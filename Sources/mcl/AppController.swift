@@ -405,7 +405,7 @@ final class AppController {
                     guard !targets.isEmpty else { return }
                     let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
                     requestConfirm(
-                        message: "Очистить содержимое \(targets.count) папок (\(formatBytes(totalBytes))) в Корзину? [y/n]"
+                        message: "Move contents of \(targets.count) folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]"
                     ) { [weak self] in
                         guard let self else { return }
                         await self.runBusy("Clearing folder contents...") {
@@ -433,7 +433,7 @@ final class AppController {
                     state.setStatus("Blocked: [🔒 self] protected package", isError: true)
                     return
                 }
-                requestConfirm(message: "Забыть квитанцию PKG '\(pkg.displayName)' (в Корзину)? [y/n]") { [weak self] in
+                requestConfirm(message: "Forget PKG receipt '\(pkg.displayName)' (move to Trash)? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Forgetting \(pkg.displayName)...") {
                         let res = await PKGManager.forgetPackage(pkg)
@@ -830,6 +830,24 @@ final class AppController {
                         self.state.setStatus(res.message, isError: !res.success)
                         await self.loadHomebrew(force: true)
                     }
+                } else if action.id == "cleanup" {
+                    requestConfirm(message: "Run 'brew cleanup --prune=all' to remove cached downloads (\(formatBytes(state.brewMaintenance.cacheSize)))? [y/n]") { [weak self] in
+                        guard let self else { return }
+                        await self.runBusy("Running \(action.title)...") {
+                            let res = await HomebrewService.runMaintenanceAction("cleanup")
+                            self.state.setStatus(res.message, isError: !res.success)
+                            await self.loadHomebrew(force: true)
+                        }
+                    }
+                } else if action.id == "autoremove" {
+                    requestConfirm(message: "Run 'brew autoremove' to uninstall unused dependencies? [y/n]") { [weak self] in
+                        guard let self else { return }
+                        await self.runBusy("Running \(action.title)...") {
+                            let res = await HomebrewService.runMaintenanceAction("autoremove")
+                            self.state.setStatus(res.message, isError: !res.success)
+                            await self.loadHomebrew(force: true)
+                        }
+                    }
                 } else {
                     await runBusy("Running \(action.title)...") {
                         let res = await HomebrewService.runMaintenanceAction(action.id)
@@ -873,7 +891,7 @@ final class AppController {
                 let selectedFiles = state.appDetailFiles.filter { state.appDetailSelectedIds.contains($0.id) && !$0.isProtected }
                 guard !selectedFiles.isEmpty else { state.setStatus("No files selected", isError: true); return }
                 let totalSize = selectedFiles.reduce(Int64(0)) { $0 + $1.size }
-                requestConfirm(message: "Удалить \(selectedFiles.count) файлов (\(formatBytes(totalSize))) в Корзину? [y/n]") { [weak self] in
+                requestConfirm(message: "Move \(selectedFiles.count) file(s) (\(formatBytes(totalSize))) to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Moving \(app.appName) files to Trash...") {
                         terminateRunningApp(bundlePath: app.path.path)
@@ -902,7 +920,7 @@ final class AppController {
                     let safeFiles = allFiles.filter { !$0.isProtected }
                     let totalBytes = safeFiles.reduce(Int64(0)) { $0 + $1.size }
                     let appNames = targets.map(\.appName).joined(separator: ", ")
-                    self.requestConfirm(message: "Удалить \(safeFiles.count) файлов (\(formatBytes(totalBytes))) для \(appNames) в Корзину? [y/n]") { [weak controller = self] in
+                    self.requestConfirm(message: "Move \(safeFiles.count) file(s) (\(formatBytes(totalBytes))) for \(appNames) to Trash? [y/n]") { [weak controller = self] in
                         guard let self = controller else { return }
                         await self.runBusy("Removing \(targets.count) app(s)...") {
                             for app in targets { terminateRunningApp(bundlePath: app.path.path) }
@@ -936,7 +954,7 @@ final class AppController {
                     return
                 }
                 let safe = targets.filter { !$0.isSelfProtected }
-                requestConfirm(message: "Удалить \(safe.count) пакет(ов) Homebrew? [y/n]") { [weak self] in
+                requestConfirm(message: "Uninstall \(safe.count) Homebrew package(s)? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Uninstalling \(safe.count) Homebrew package(s)...") {
                         let res = await HomebrewService.uninstall(packages: safe)
@@ -950,7 +968,7 @@ final class AppController {
                 guard list.indices.contains(state.currentCursor) else { return }
                 let tap = list[state.currentCursor]
                 guard !tap.isSelfProtected else { state.setStatus("Protected tap [🔒 self]", isError: true); return }
-                requestConfirm(message: "Удалить tap '\(tap.name)'? [y/n]") { [weak self] in
+                requestConfirm(message: "Remove Homebrew tap '\(tap.name)'? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Removing tap \(tap.name)...") {
                         let res = await HomebrewService.removeTap(tap)
@@ -964,7 +982,7 @@ final class AppController {
             let targets = selectedOrFocusedOrphans()
             guard !targets.isEmpty else { return }
             let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-            requestConfirm(message: "Удалить \(targets.count) осиротевших файлов (\(formatBytes(totalBytes))) в Корзину? [y/n]") { [weak self] in
+            requestConfirm(message: "Move \(targets.count) orphaned item(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Moving orphaned files to Trash...") {
                     let res = TrashManager.shared.moveToTrash(urls: targets.map(\.url), bundleName: "Orphaned")
@@ -986,7 +1004,7 @@ final class AppController {
                 let targets = selectedOrFocusedDevPaths()
                 guard !targets.isEmpty else { return }
                 let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-                requestConfirm(message: "Удалить \(targets.count) Dev-папок (\(formatBytes(totalBytes))) в Корзину? [y/n]") { [weak self] in
+                requestConfirm(message: "Move \(targets.count) Dev folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Moving Dev folders to Trash...") {
                         let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "DevCaches")
@@ -999,7 +1017,7 @@ final class AppController {
                 let targets = selectedOrFocusedWorkspaces()
                 guard !targets.isEmpty else { return }
                 let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-                requestConfirm(message: "Удалить \(targets.count) осиротевших workspaces (\(formatBytes(totalBytes))) в Корзину? [y/n]") { [weak self] in
+                requestConfirm(message: "Move \(targets.count) orphaned workspace(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Cleaning orphaned workspaces...") {
                         let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Workspaces")
@@ -1011,7 +1029,7 @@ final class AppController {
             case .pip:
                 let targets = selectedOrFocusedPip()
                 guard !targets.isEmpty else { return }
-                requestConfirm(message: "Удалить \(targets.count) pip пакет(ов)? [y/n]") { [weak self] in
+                requestConfirm(message: "Uninstall \(targets.count) pip package(s)? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Uninstalling \(targets.count) pip package(s)...") {
                         let res = await DevScanner.uninstallPipPackages(targets.map(\.name))
@@ -1026,7 +1044,7 @@ final class AppController {
             let targets = selectedOrFocusedPlugins()
             guard !targets.isEmpty else { return }
             let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-            requestConfirm(message: "Удалить \(targets.count) плагин(ов) (\(formatBytes(totalBytes))) в Корзину? [y/n]") { [weak self] in
+            requestConfirm(message: "Move \(targets.count) plugin(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Moving plugins to Trash...") {
                     let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Plugins")
@@ -1045,7 +1063,7 @@ final class AppController {
         case .pkgs:
             if let pkg = state.activePkgDetail {
                 let files = Array(state.pkgBomSelectedPaths)
-                requestConfirm(message: "Удалить \(files.count) файлов + квитанцию PKG '\(pkg.displayName)' в Корзину? [y/n]") { [weak self] in
+                requestConfirm(message: "Move \(files.count) file(s) + PKG receipt '\(pkg.displayName)' to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Uninstalling PKG \(pkg.displayName)...") {
                         let res = await PKGManager.uninstallPackage(pkg, selectedFiles: files)
@@ -1073,8 +1091,8 @@ final class AppController {
                     }
                     let names = targets.map(\.displayName).joined(separator: ", ")
                     let promptMsg = totalFiles > 0
-                        ? "Удалить \(totalFiles) файлов + квитанцию PKG (\(names)) в Корзину? [y/n]"
-                        : "Файлы на диске не найдены. Забыть квитанцию PKG (\(names)) в Корзину? [y/n]"
+                        ? "Move \(totalFiles) file(s) + PKG receipt(s) (\(names)) to Trash? [y/n]"
+                        : "No files found on disk. Forget PKG receipt(s) (\(names)) to Trash? [y/n]"
                     self.requestConfirm(message: promptMsg) { [weak controller = self] in
                         guard let self = controller else { return }
                         await self.runBusy("Uninstalling \(targets.count) PKG(s)...") {
@@ -1106,7 +1124,7 @@ final class AppController {
         case .services:
             let targets = selectedOrFocusedServices()
             guard !targets.isEmpty else { return }
-            requestConfirm(message: "Выгрузить и удалить \(targets.count) служб(у) в Корзину? [y/n]") { [weak self] in
+            requestConfirm(message: "Unload and move \(targets.count) service(s) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Removing \(targets.count) service(s)...") {
                     var ok = 0
@@ -1128,7 +1146,7 @@ final class AppController {
     }
 
     private func requestConfirm(message: String, isDanger: Bool = true, action: @escaping @MainActor () async -> Void) {
-        if ConfigStore.shared.current.confirmBeforeDelete {
+        if isDanger || ConfigStore.shared.current.confirmBeforeDelete {
             state.pendingConfirm = PendingConfirmation(
                 prompt: ConfirmPrompt(message: message, isDanger: isDanger),
                 onConfirm: action

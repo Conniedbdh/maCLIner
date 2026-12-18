@@ -2,6 +2,15 @@
 
 Clean, reactive, zero-dependency TUI uninstaller and package manager written in pure Swift 6.3+ for **macOS 27+ (Apple Silicon `arm64` only)**, distilled from the hardened Pearcleaner fork.
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/Conniedbdh/maCLIner/main/scripts/install.sh | sh
+```
+
+Then run **`mcl`** in your terminal (`mcl -v` for version, `mcl --update` to update from GitHub Releases).
+*Installs a single native `arm64` binary to `/usr/local/bin/mcl` (or `~/.local/bin/mcl`) with SHA-256 verification and no Gatekeeper quarantine.*
+
+---
+
 ## Features (7 Interactive Tabs)
 
 Switch tabs instantly with `1`–`7` or `Tab` / `Shift+Tab` (full EN & RU keyboard layout support):
@@ -43,35 +52,10 @@ Switch tabs instantly with `1`–`7` or `Tab` / `Shift+Tab` (full EN & RU keyboa
 
 ## Safety & Permissions
 
-- **Trash by default** with two-step bottom-bar confirmation (`[y/n]`).
+- **Trash by default** with mandatory two-step `[y/n]` confirmation on every deletion.
 - **Self-Protection (`[🔒 self]`)**: `mcl` resolves its own executable path, symlinks, config directory (`~/.config/mcl`), and Homebrew formula/tap (if installed via brew) and refuses to delete itself.
 - **Full Disk Access check** on startup (shows `! No FDA` in the top-right only if missing).
 - **On-demand native `sudo`**: prompts in the terminal only when touching protected system directories (`/Library`, `/var/db/receipts`, system LaunchDaemons).
-
-## Install
-
-### One-line install (GitHub Releases, no Gatekeeper quarantine)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Conniedbdh/maCLIner/main/scripts/install.sh | sh
-```
-
-The installer downloads the latest `arm64` binary from GitHub Releases, verifies its SHA-256 checksum (if provided), and installs it to `/usr/local/bin/mcl` (or `~/.local/bin/mcl` if `/usr/local/bin` is not writable).
-
-### Build from source (macOS 27, Apple Silicon)
-
-```sh
-swift build -c release --arch arm64
-sudo cp "$(swift build -c release --arch arm64 --show-bin-path)/mcl" /usr/local/bin/mcl
-```
-
-## CLI Usage
-
-```sh
-mcl            # Launch interactive TUI (or `mcl run`)
-mcl -v         # Show version
-mcl --update   # Update binary from GitHub Releases
-```
 
 ## Configuration
 
@@ -90,19 +74,24 @@ Stored at `~/.config/mcl/config.json` (also editable inside the TUI via `s`):
 }
 ```
 
-## Publishing a New Release
+## Build from Source & Releases
 
-1. Bump `version` in `Sources/mcl/AppInfoVersion.swift` (e.g. `"1.1"`).
-2. Build the release `arm64` binary and generate its SHA-256 checksum:
+Requires **macOS 27.0+** on **Apple Silicon (`arm64`)** and Swift 6.3+:
 
 ```sh
 swift build -c release --arch arm64
-cp "$(swift build -c release --arch arm64 --show-bin-path)/mcl" mcl-arm64
-shasum -a 256 mcl-arm64 > mcl-arm64.sha256
+sudo cp "$(swift build -c release --arch arm64 --show-bin-path)/mcl" /usr/local/bin/mcl
 ```
 
-3. Create a GitHub Release on `Conniedbdh/maCLIner` with tag `1.1` (or `v1.1` — both work identically) and upload both `mcl-arm64` and `mcl-arm64.sha256` as release assets.
-4. Existing users can now update via `mcl --update`, and new users via the one-line `install.sh` command.
+To publish a GitHub Release:
+1. Update `version` in `Sources/mcl/AppInfoVersion.swift` (e.g. `"1.1"`).
+2. Build and checksum:
+   ```sh
+   swift build -c release --arch arm64
+   cp "$(swift build -c release --arch arm64 --show-bin-path)/mcl" mcl-arm64
+   shasum -a 256 mcl-arm64 > mcl-arm64.sha256
+   ```
+3. Create a GitHub Release with tag `1.1` (or `v1.1`) and attach `mcl-arm64` and `mcl-arm64.sha256`.
 
 ## License
 
