@@ -1,0 +1,151 @@
+import Foundation
+import CryptoKit
+import MclCore
+
+enum SelfUpdater {
+    private struct GitHubRelease: Decodable {
+        let tag_name: String
+        let html_url: String
+        let assets: [Asset]
+
+        struct Asset: Decodable {
+            let name: String
+            let browser_download_url: String
+        }
+    }
+
+    static func runUpdate() async -> Int32 {
+        print("Checking for updates from github.com/\(MclMeta.githubRepo)...")
+
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(MclMeta.githubRepo)/releases/latest") else {
+            fputs("Error: Invalid update URL.\n", stderr)
+            return 1
+        }
+
+        var request = URLRequest(url: apiURL)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("maCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 15
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                if http.statusCode == 404 {
+                    print("No releases published yet at github.com/\(MclMeta.githubRepo).")
+                    return 0
+                }
+                fputs("Error: GitHub API returned HTTP \(http.statusCode).\n", stderr)
+                return 1
+            }
+
+            let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
+            let latestVersion = release.tag_name.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            if !isNewer(latest: latestVersion, current: MclMeta.version) {
+                print("maCLIner v\(MclMeta.version) is already up to date.")
+                return 0
+            }
+
+            print("Found new version: v\(latestVersion) (current: v\(MclMeta.version))")
+
+            guard let binaryAsset = release.assets.first(where: {
+                let n = $0.name.lowercased()
+                return n == "mcl" || n == "mcl-arm64" || n == "mcl-macos-arm64"
+            }), let downloadURL = URL(string: binaryAsset.browser_download_url) else {
+                fputs("Error: No arm64 binary asset found in release \(release.tag_name).\n", stderr)
+                fputs("Visit: \(release.html_url)\n", stderr)
+                return 1
+            }
+
+            print("Downloading \(binaryAsset.name)...")
+            let (binData, binResp) = try await URLSession.shared.data(from: downloadURL)
+            if let http = binResp as? HTTPURLResponse, http.statusCode != 200 {
+                fputs("Error: Download failed with HTTP \(http.statusCode).\n", stderr)
+                return 1
+            }
+
+            // Optional SHA-256 verification if checksum asset exists
+            if let shaAsset = release.assets.first(where: {
+                $0.name.lowercased().hasSuffix(".sha256") || $0.name.lowercased() == "checksums.txt"
+            }), let shaURL = URL(string: shaAsset.browser_download_url) {
+                if let (shaData, _) = try? await URLSession.shared.data(from: shaURL),
+                   let shaText = String(data: shaData, encoding: .utf8) {
+                    let expected = extractExpectedSHA256(from: shaText, assetName: binaryAsset.name)
+                    if let expected {
+                        let actual = SHA256.hash(data: binData).map { String(format: "%02x", $0) }.joined()
+                        guard actual.lowercased() == expected.lowercased() else {
+                            fputs("Error: SHA-256 checksum mismatch! Aborting update.\n", stderr)
+                            return 1
+                        }
+                        print("SHA-256 checksum verified ✓")
+                    }
+                }
+            }
+
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mcl-update-\(UUID().uuidString)")
+            try binData.write(to: tmpURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpURL.path)
+
+            let targetPath = SelfProtection.shared.resolvedExecutablePath
+            let targetURL = URL(fileURLWithPath: targetPath)
+            let parentDir = targetURL.deletingLastPathComponent().path
+
+            if FileManager.default.isWritableFile(atPath: parentDir) {
+                let backupPath = targetPath + ".old"
+                try? FileManager.default.removeItem(atPath: backupPath)
+                if FileManager.default.fileExists(atPath: targetPath) {
+                    try FileManager.default.moveItem(atPath: targetPath, toPath: backupPath)
+                }
+                try FileManager.default.moveItem(atPath: tmpURL.path, toPath: targetPath)
+                try? FileManager.default.removeItem(atPath: backupPath)
+            } else {
+                let cmd = "/bin/mv -f \(shellQuote(tmpURL.path)) \(shellQuote(targetPath)) && /bin/chmod 755 \(shellQuote(targetPath))"
+                let res = SudoRunner.shared.runPrivilegedShell(
+                    cmd,
+                    reason: "Administrator privileges required to replace \(targetPath)."
+                )
+                guard res.success else {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    fputs("Error: Failed to install update: \(res.output)\n", stderr)
+                    return 1
+                }
+            }
+
+            print("Successfully updated maCLIner to v\(latestVersion) at \(targetPath).")
+            return 0
+        } catch {
+            fputs("Update failed: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    private static func isNewer(latest: String, current: String) -> Bool {
+        let l = latest.split(separator: ".").compactMap { Int($0) }
+        let c = current.split(separator: ".").compactMap { Int($0) }
+        let count = max(l.count, c.count)
+        for i in 0..<count {
+            let lv = i < l.count ? l[i] : 0
+            let cv = i < c.count ? c[i] : 0
+            if lv != cv { return lv > cv }
+        }
+        return false
+    }
+
+    private static func extractExpectedSHA256(from text: String, assetName: String) -> String? {
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+            if parts.count == 1 && parts[0].count == 64 {
+                return parts[0]
+            }
+            if parts.count >= 2 && parts[0].count == 64 {
+                let file = parts.last?.trimmingCharacters(in: CharacterSet(charactersIn: "*")) ?? ""
+                if file == assetName || file.hasSuffix("/\(assetName)") {
+                    return parts[0]
+                }
+            }
+        }
+        return nil
+    }
+}
