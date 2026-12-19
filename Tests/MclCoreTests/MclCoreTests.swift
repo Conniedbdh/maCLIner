@@ -136,16 +136,6 @@ struct MclCoreTests {
         ))
     }
 
-    @Test("FuzzySearch ranks exact prefix matches higher")
-    func fuzzySearchRanking() {
-        let items = ["Visual Studio Code", "CodeRunner", "Xcode", "VLC"]
-        let filtered = fuzzyFilterItems(items, query: "code") { $0 }
-        #expect(filtered.first == "CodeRunner")
-        #expect(filtered.contains("Visual Studio Code"))
-        #expect(filtered.contains("Xcode"))
-        #expect(!filtered.contains("VLC"))
-    }
-
     @Test("DevScanner marks Xcode/CLT/System pip packages as read-only protected")
     func pipProtectionClassification() {
         #expect(DevScanner.pipProtectionReason(
@@ -206,5 +196,137 @@ struct MclCoreTests {
             arguments: ["-c", "import os, sys; sys.exit(0 if os.getpgrp() == \(parentPgrp) else 1)"]
         )
         #expect(sameGroupCode == 0)
+    }
+
+    @Test("AppPathsFetcher resolves wrapped apps without collapsing to / and protects personal roots")
+    func wrappedAppAndPersonalFoldersSafety() {
+        let wrappedOuter = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/MyiOSApp.app"),
+            bundleIdentifier: "com.example.iosapp",
+            appName: "MyiOSApp",
+            appVersion: "1.0",
+            wrapped: true
+        )
+        let fetcherOuter = AppPathsFetcher(appInfo: wrappedOuter, allApps: [wrappedOuter])
+        #expect(fetcherOuter.resolvedTopLevelAppURL().path == "/Applications/MyiOSApp.app")
+
+        let wrappedInner = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/MyiOSApp.app/Wrapper/Inner.app"),
+            bundleIdentifier: "com.example.iosapp",
+            appName: "MyiOSApp",
+            appVersion: "1.0",
+            wrapped: true
+        )
+        let fetcherInner = AppPathsFetcher(appInfo: wrappedInner, allApps: [wrappedInner])
+        #expect(fetcherInner.resolvedTopLevelAppURL().path == "/Applications/MyiOSApp.app")
+
+        // Locations must not scan ~/Documents or ~/Desktop
+        let locs = Locations()
+        #expect(!locs.apps.paths.contains("\(homePath)/Documents"))
+        #expect(!locs.apps.paths.contains("\(homePath)/Desktop"))
+
+        // Personal & private roots must be protected
+        #expect(fetcherOuter.isProtectedSystemOrSiblingURL(URL(fileURLWithPath: "\(homePath)/Movies")))
+        #expect(fetcherOuter.isProtectedSystemOrSiblingURL(URL(fileURLWithPath: "\(homePath)/Music")))
+        #expect(fetcherOuter.isProtectedSystemOrSiblingURL(URL(fileURLWithPath: "\(homePath)/Pictures")))
+        #expect(fetcherOuter.isProtectedSystemOrSiblingURL(URL(fileURLWithPath: "\(homePath)/.ssh")))
+        #expect(fetcherOuter.isProtectedSystemOrSiblingURL(URL(fileURLWithPath: "/private/var")))
+    }
+
+    @Test("AppPathsFetcher identifies shared vendor containers for safe recursion and supports searchTextContent")
+    func vendorContainerAndContentSearch() throws {
+        let chrome = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            appVersion: "130.0"
+        )
+        let fetcherDisabled = AppPathsFetcher(appInfo: chrome, allApps: [chrome], searchTextContent: false)
+        let fetcherEnabled = AppPathsFetcher(appInfo: chrome, allApps: [chrome], searchTextContent: true)
+
+        let googleCaches = URL(fileURLWithPath: "\(homePath)/Library/Caches/Google")
+        #expect(fetcherDisabled.isProtectedSystemOrSiblingURL(googleCaches))
+        #expect(fetcherDisabled.isSharedVendorContainer(googleCaches))
+
+        // Test plist content matching inside a temp LaunchAgents directory
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-content-\(UUID().uuidString)/LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot.deletingLastPathComponent()) }
+
+        let plistURL = tmpRoot.appendingPathComponent("com.vendor.helper.plist")
+        let plistDict: [String: Any] = [
+            "Label": "com.vendor.helper",
+            "ProgramArguments": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .binary, options: 0)
+        try data.write(to: plistURL)
+
+        #expect(!fetcherDisabled.matchesFileContent(at: plistURL))
+        #expect(fetcherEnabled.matchesFileContent(at: plistURL))
+    }
+
+    @Test("OrphanScanner resolves UUID containers and preserves short app names in Deep mode")
+    func orphanUuidContainersAndDeepShortNames() throws {
+        let tmpContainers = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-orphans-\(UUID().uuidString)/Containers", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpContainers, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpContainers.deletingLastPathComponent()) }
+
+        let installedArc = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Arc.app"),
+            bundleIdentifier: "company.thebrowser.Browser",
+            appName: "Arc",
+            appVersion: "1.0"
+        )
+        let scanner = OrphanScanner(installedApps: [installedArc], sensitivity: .deep)
+
+        // Short app name must stay protected even in Deep mode
+        let arcSupport = URL(fileURLWithPath: "\(homePath)/Library/Application Support/Arc")
+        #expect(scanner.shouldSkipCandidate(name: "Arc", url: arcSupport))
+
+        // UUID container belonging to an installed app -> skipped
+        let installedUUID = "11111111-2222-3333-4444-555555555555"
+        let installedDir = tmpContainers.appendingPathComponent(installedUUID, isDirectory: true)
+        try FileManager.default.createDirectory(at: installedDir, withIntermediateDirectories: true)
+        let installedMeta = try PropertyListSerialization.data(
+            fromPropertyList: ["MCMMetadataIdentifier": "company.thebrowser.Browser"],
+            format: .xml,
+            options: 0
+        )
+        try installedMeta.write(to: installedDir.appendingPathComponent(".com.apple.containermanagerd.metadata.plist"))
+        #expect(scanner.shouldSkipCandidate(name: installedUUID, url: installedDir))
+
+        // UUID container belonging to an uninstalled third-party app -> NOT skipped (detected as orphan!)
+        let orphanUUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        let orphanDir = tmpContainers.appendingPathComponent(orphanUUID, isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        let orphanMeta = try PropertyListSerialization.data(
+            fromPropertyList: ["MCMMetadataIdentifier": "com.removedvendor.ghostapp"],
+            format: .xml,
+            options: 0
+        )
+        try orphanMeta.write(to: orphanDir.appendingPathComponent(".com.apple.containermanagerd.metadata.plist"))
+        #expect(!scanner.shouldSkipCandidate(name: orphanUUID, url: orphanDir))
+    }
+
+    @Test("PKGManager normalizes relative install prefixes and DevScanner handles workspace URIs safely")
+    func pkgPrefixAndWorkspaceUriSafety() {
+        #expect(PKGManager.normalizeInstallPrefix("") == "/")
+        #expect(PKGManager.normalizeInstallPrefix(".") == "/")
+        #expect(PKGManager.normalizeInstallPrefix("Applications") == "/Applications/")
+        #expect(PKGManager.normalizeInstallPrefix("./Applications") == "/Applications/")
+        #expect(PKGManager.normalizeInstallPrefix("/usr/local") == "/usr/local/")
+
+        #expect(DevScanner.parseWorkspaceFileURI("file:///Users/test/My%20App") == "/Users/test/My App")
+        #expect(DevScanner.parseWorkspaceFileURI("file://localhost/Users/test/Proj") == "/Users/test/Proj")
+        #expect(DevScanner.parseWorkspaceFileURI("vscode-remote://ssh-remote+box/home/dev") == nil)
+        #expect(DevScanner.isOnUnmountedExternalVolume("/Volumes/NonExistentExternalDrive999/Project"))
+        #expect(!DevScanner.isOnUnmountedExternalVolume("/Users/test/Project"))
+
+        let trash = TrashManager()
+        #expect(!trash.isSafeToDelete("/private/var"))
+        #expect(!trash.isSafeToDelete("/private/etc"))
+        #expect(!trash.isSafeToDelete("\(homePath)/.ssh"))
     }
 }

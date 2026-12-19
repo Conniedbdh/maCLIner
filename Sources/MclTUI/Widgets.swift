@@ -45,6 +45,16 @@ public struct ConfirmPrompt: Sendable {
     }
 }
 
+public struct ControlHint: Sendable {
+    public let key: String
+    public let description: String
+
+    public init(_ key: String, _ description: String) {
+        self.key = key
+        self.description = description
+    }
+}
+
 public enum TUIWidgets {
     private static let spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -52,7 +62,7 @@ public enum TUIWidgets {
         spinnerFrames[abs(tick) % spinnerFrames.count]
     }
 
-    /// Draws the top navigation bar (rows 0..1) with 7 numbered tabs and FDA status.
+    /// Draws the top navigation bar (rows 0..1) with tabs, help hint, FDA warning, and version.
     public static func drawTopBar(
         into buf: ScreenBuffer,
         tabs: [String],
@@ -69,28 +79,37 @@ public enum TUIWidgets {
 
         let verText = "v\(version)"
         let verW = ScreenBuffer.stringDisplayWidth(verText)
+        let helpKeyText = "\"h\""
+        let helpLabelText = " Help"
+        let helpW = ScreenBuffer.stringDisplayWidth(helpKeyText + helpLabelText)
         let fdaWarnText = fda.hasFullDiskAccess ? "" : " ! No FDA "
         let fdaWarnW = ScreenBuffer.stringDisplayWidth(fdaWarnText)
-        let rightReserved = verW + (fdaWarnW > 0 ? fdaWarnW + 1 : 0) + 2
+        let rightReserved = verW + helpW + 2 + (fdaWarnW > 0 ? fdaWarnW + 2 : 0) + 2
 
         for (idx, name) in tabs.enumerated() {
-            let label = " \(idx + 1):\(name) "
+            let label = " \(name) "
+            let labelW = ScreenBuffer.stringDisplayWidth(label)
+            if x + labelW > w - rightReserved { break }
             let isActive = idx == activeIndex
             let style = isActive
                 ? CellStyle(fg: Theme.accentBright, bg: Theme.surfaceBg, bold: true)
                 : CellStyle(fg: Theme.muted, bg: Theme.surfaceBg)
             let written = buf.write(x: x, y: 0, text: label, style: style)
             x += written + 1
-            if x >= w - rightReserved { break }
         }
 
-        // Right side: version (and FDA warning only when missing)
+        // Right side: [FDA warning]  "h" Help  vX.Y
         let verX = w - verW - 1
         if verX > x {
             buf.write(x: verX, y: 0, text: verText, style: CellStyle(fg: Theme.muted, bg: Theme.surfaceBg))
         }
+        let helpX = verX - helpW - 2
+        if helpX > x {
+            let kw = buf.write(x: helpX, y: 0, text: helpKeyText, style: CellStyle(fg: Theme.white, bg: Theme.surfaceBg))
+            buf.write(x: helpX + kw, y: 0, text: helpLabelText, style: CellStyle(fg: Theme.muted, bg: Theme.surfaceBg))
+        }
         if !fda.hasFullDiskAccess {
-            let warnX = verX - fdaWarnW - 1
+            let warnX = helpX - fdaWarnW - 2
             if warnX > x {
                 buf.write(x: warnX, y: 0, text: fdaWarnText, style: CellStyle(fg: Theme.yellow, bg: Theme.warnBg, bold: true))
             }
@@ -100,36 +119,48 @@ public enum TUIWidgets {
         buf.write(x: 0, y: 1, text: String(repeating: "─", count: w), style: CellStyle(fg: Theme.border))
     }
 
-    /// Draws a hint line of `"key" Action | "key" Action` segments in calm dim/muted text.
-    public static func drawHintBar(
+    /// Draws a secondary tab bar (used for Homebrew and Dev submodes switched via `m`).
+    public static func drawSubTabBar(
         into buf: ScreenBuffer,
         y: Int,
-        hints: String,
-        bg: ANSIColor = .default
+        tabs: [String],
+        activeIndex: Int
     ) {
         let w = buf.width
-        buf.fillRect(x: 0, y: y, w: w, h: 1, style: CellStyle(fg: Theme.muted, bg: bg))
-        buf.write(x: 1, y: y, text: hints, style: CellStyle(fg: Theme.muted, bg: bg), maxWidth: w - 2)
+        buf.fillRect(x: 0, y: y, w: w, h: 1, style: .plain)
+
+        var x = 1
+        for (idx, name) in tabs.enumerated() {
+            let label = " \(name) "
+            let labelW = ScreenBuffer.stringDisplayWidth(label)
+            if x + labelW > w - 1 { break }
+            let isActive = idx == activeIndex
+            let style = isActive
+                ? CellStyle(fg: Theme.accentBright, bold: true)
+                : CellStyle(fg: Theme.muted)
+            let written = buf.write(x: x, y: y, text: label, style: style)
+            x += written + 1
+        }
     }
 
-    /// Draws the sub-header / live filter bar in calm dim/muted text.
+    /// Draws the sub-header bar (with optional inline input prompt for Homebrew search/tap).
     public static func drawSubHeader(
         into buf: ScreenBuffer,
         y: Int,
         leftInfo: String,
-        filterText: String,
-        isFiltering: Bool,
+        inputText: String = "",
+        isInputActive: Bool = false,
         rightInfo: String
     ) {
         let w = buf.width
         buf.fillRect(x: 0, y: y, w: w, h: 1, style: .plain)
 
         var x = 1
-        if isFiltering || !filterText.isEmpty {
-            let prefix = " / "
+        if isInputActive {
+            let prefix = " > "
             x += buf.write(x: x, y: y, text: prefix, style: CellStyle(fg: Theme.cyan, bold: true))
-            let queryDisplay = filterText + (isFiltering ? "▌" : "")
-            x += buf.write(x: x, y: y, text: queryDisplay, style: CellStyle(fg: Theme.white, bold: isFiltering), maxWidth: max(10, w / 2))
+            let queryDisplay = inputText + "▌"
+            x += buf.write(x: x, y: y, text: queryDisplay, style: CellStyle(fg: Theme.white, bold: true), maxWidth: max(10, w / 2))
             x += 2
         }
 
@@ -262,7 +293,7 @@ public enum TUIWidgets {
         }
     }
 
-    /// Draws the bottom status/confirm bar (row `h - 2`) and dim global hints (row `h - 1`).
+    /// Draws the bottom status/confirm/busy bar on the last row (`h - 1`), or a clean divider when idle.
     public static func drawBottomBar(
         into buf: ScreenBuffer,
         confirm: ConfirmPrompt?,
@@ -270,32 +301,80 @@ public enum TUIWidgets {
         statusIsError: Bool,
         isBusy: Bool,
         busyText: String,
-        globalHints: String,
         tick: Int
     ) {
         let w = buf.width
         let h = buf.height
-        guard h >= 3 else { return }
+        guard h >= 2 else { return }
+        let rowY = h - 1
 
-        // Row h-2: confirm bar, spinner, status toast, or clean divider
         if let confirm {
             let bg = confirm.isDanger ? Theme.dangerBg : Theme.warnBg
-            buf.fillRect(x: 0, y: h - 2, w: w, h: 1, style: CellStyle(fg: Theme.white, bg: bg, bold: true))
-            buf.write(x: 1, y: h - 2, text: "⚠ \(confirm.message)", style: CellStyle(fg: Theme.white, bg: bg, bold: true), maxWidth: w - 2)
+            buf.fillRect(x: 0, y: rowY, w: w, h: 1, style: CellStyle(fg: Theme.white, bg: bg, bold: true))
+            buf.write(x: 1, y: rowY, text: "⚠ \(confirm.message)", style: CellStyle(fg: Theme.white, bg: bg, bold: true), maxWidth: w - 2)
         } else if isBusy {
-            buf.fillRect(x: 0, y: h - 2, w: w, h: 1, style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg))
-            buf.write(x: 1, y: h - 2, text: "\(spinnerFrame(tick: tick)) \(busyText)", style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg, bold: true), maxWidth: w - 2)
+            buf.fillRect(x: 0, y: rowY, w: w, h: 1, style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg))
+            buf.write(x: 1, y: rowY, text: "\(spinnerFrame(tick: tick)) \(busyText)", style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg, bold: true), maxWidth: w - 2)
         } else if let statusMessage, !statusMessage.isEmpty {
             let fg = statusIsError ? Theme.red : Theme.accentBright
-            buf.fillRect(x: 0, y: h - 2, w: w, h: 1, style: CellStyle(fg: fg, bg: Theme.surfaceBg))
-            buf.write(x: 1, y: h - 2, text: statusMessage, style: CellStyle(fg: fg, bg: Theme.surfaceBg), maxWidth: w - 2)
+            buf.fillRect(x: 0, y: rowY, w: w, h: 1, style: CellStyle(fg: fg, bg: Theme.surfaceBg))
+            buf.write(x: 1, y: rowY, text: statusMessage, style: CellStyle(fg: fg, bg: Theme.surfaceBg), maxWidth: w - 2)
         } else {
-            buf.write(x: 0, y: h - 2, text: String(repeating: "─", count: w), style: CellStyle(fg: Theme.border))
+            buf.write(x: 0, y: rowY, text: String(repeating: "─", count: w), style: CellStyle(fg: Theme.border))
+        }
+    }
+
+    /// Draws the centered Controls / Help modal overlay (toggled via `h`).
+    public static func drawHelpModal(
+        into buf: ScreenBuffer,
+        contextTitle: String,
+        contextualHints: [ControlHint],
+        globalHints: [ControlHint]
+    ) {
+        let contextRows = contextualHints.isEmpty ? 0 : (contextualHints.count + 2)
+        let neededH = 6 + contextRows + globalHints.count
+        let boxW = min(buf.width - 4, 72)
+        let boxH = min(buf.height - 2, max(12, neededH))
+        guard boxW >= 40, boxH >= 10 else { return }
+
+        let x = (buf.width - boxW) / 2
+        let y = (buf.height - boxH) / 2
+        let bg = Theme.surfaceBg
+
+        buf.drawBox(
+            x: x, y: y, w: boxW, h: boxH,
+            title: "Controls",
+            style: CellStyle(fg: Theme.accent, bg: bg),
+            bgStyle: CellStyle(fg: Theme.white, bg: bg)
+        )
+
+        let keyColW = min(20, max(12, boxW / 3))
+        let descX = x + 3 + keyColW + 1
+        let descMaxW = max(10, x + boxW - descX - 2)
+        let maxContentY = y + boxH - 2
+
+        var drawY = y + 2
+
+        func drawSection(title: String, items: [ControlHint]) {
+            guard drawY < maxContentY else { return }
+            buf.write(x: x + 2, y: drawY, text: title, style: CellStyle(fg: Theme.accentBright, bg: bg, bold: true), maxWidth: boxW - 4)
+            drawY += 1
+            for item in items {
+                guard drawY < maxContentY else { return }
+                buf.write(x: x + 3, y: drawY, text: item.key, style: CellStyle(fg: Theme.cyan, bg: bg, bold: true), maxWidth: keyColW)
+                buf.write(x: descX, y: drawY, text: item.description, style: CellStyle(fg: Theme.white, bg: bg), maxWidth: descMaxW)
+                drawY += 1
+            }
         }
 
-        // Row h-1: dim global keybinding hints
-        buf.fillRect(x: 0, y: h - 1, w: w, h: 1, style: CellStyle(fg: Theme.muted, bg: Theme.surfaceBg))
-        buf.write(x: 1, y: h - 1, text: globalHints, style: CellStyle(fg: Theme.muted, bg: Theme.surfaceBg), maxWidth: w - 2)
+        if !contextualHints.isEmpty {
+            drawSection(title: contextTitle, items: contextualHints)
+            drawY += 1
+        }
+        drawSection(title: "Global", items: globalHints)
+
+        let footerY = y + boxH - 2
+        buf.write(x: x + 2, y: footerY, text: "\"Esc\" / \"h\" Close", style: CellStyle(fg: Theme.muted, bg: bg), maxWidth: boxW - 4)
     }
 
     /// Draws the centered Settings modal overlay (toggled via `s`).

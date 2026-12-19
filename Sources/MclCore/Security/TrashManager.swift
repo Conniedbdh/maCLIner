@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct TrashResult: Sendable {
     public let success: Bool
@@ -49,7 +50,11 @@ public final class TrashManager: Sendable {
             "/sbin",
             "/etc",
             "/var",
+            "/tmp",
             "/private",
+            "/private/var",
+            "/private/etc",
+            "/private/tmp",
             homePath,
             "\(homePath)/Desktop",
             "\(homePath)/Documents",
@@ -66,7 +71,11 @@ public final class TrashManager: Sendable {
             "\(homePath)/Library/Preferences",
             "\(homePath)/Applications",
             "\(homePath)/.Trash",
-            "\(homePath)/.config"
+            "\(homePath)/.config",
+            "\(homePath)/.local",
+            "\(homePath)/.cache",
+            "\(homePath)/.ssh",
+            "\(homePath)/.gnupg"
         ]
     }
 
@@ -137,7 +146,12 @@ public final class TrashManager: Sendable {
         let cleanFolderName = rawFolderName
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        let bundleFolderPath = "\(trashPath)/\(cleanFolderName)_\(timestamp)"
+        var bundleFolderPath = "\(trashPath)/\(cleanFolderName)_\(timestamp)"
+        var collisionIdx = 1
+        while fm.fileExists(atPath: bundleFolderPath) {
+            bundleFolderPath = "\(trashPath)/\(cleanFolderName)_\(timestamp)-\(collisionIdx)"
+            collisionIdx += 1
+        }
 
         // Remove immutable flag if set on user-writable files
         for url in safeURLs {
@@ -145,7 +159,7 @@ public final class TrashManager: Sendable {
         }
 
         var seenNames: [String: Int] = [:]
-        var mvCommands: [String] = []
+        var movePairs: [(source: URL, dest: String)] = []
         for file in safeURLs {
             let base = file.lastPathComponent
             var count = seenNames[base] ?? 0
@@ -159,46 +173,84 @@ public final class TrashManager: Sendable {
             seenNames[base] = count
 
             let dest = "\(bundleFolderPath)/\(finalName)"
-            mvCommands.append("/bin/mv \(shellQuote(file.path)) \(shellQuote(dest))")
+            movePairs.append((source: file, dest: dest))
         }
 
-        let mkdirCmd = "/bin/mkdir -p \(shellQuote(bundleFolderPath))"
-        let moveChain = "\(mkdirCmd) && \(mvCommands.joined(separator: " && "))"
-        let fullCommand: String
-        if let preCommand, !preCommand.isEmpty {
-            fullCommand = "\(preCommand) ; \(moveChain)"
-        } else {
-            fullCommand = moveChain
-        }
+        let hasPreCommand = !(preCommand?.isEmpty ?? true)
+        let needsSudo = forcePrivileged || hasPreCommand || safeURLs.contains { requiresPrivileges($0) }
 
-        let needsSudo = forcePrivileged || safeURLs.contains { requiresPrivileges($0) }
+        var movedCount = 0
+        var remainingForSudo: [(source: URL, dest: String)] = []
 
         if !needsSudo {
-            let direct = runDirectShell(fullCommand)
-            if direct.success {
-                return TrashResult(
-                    success: true,
-                    trashedCount: safeURLs.count,
-                    skippedProtectedCount: skipped,
-                    bundleFolderPath: bundleFolderPath,
-                    error: nil
-                )
+            do {
+                try fm.createDirectory(atPath: bundleFolderPath, withIntermediateDirectories: true)
+            } catch {
+                // Fall back to sudo if we cannot create the Trash bundle folder
+                remainingForSudo = movePairs
             }
-            // Fall through to sudo if permission denied
-            let lower = direct.output.lowercased()
-            if !lower.contains("permission denied") && !lower.contains("operation not permitted") {
-                return TrashResult(
-                    success: false,
-                    trashedCount: 0,
-                    skippedProtectedCount: skipped,
-                    bundleFolderPath: nil,
-                    error: direct.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
+
+            if remainingForSudo.isEmpty {
+                var nonPermError: String? = nil
+                for pair in movePairs {
+                    do {
+                        try fm.moveItem(atPath: pair.source.path, toPath: pair.dest)
+                        movedCount += 1
+                    } catch {
+                        let nsErr = error as NSError
+                        let msg = error.localizedDescription.lowercased()
+                        let isPerm = nsErr.code == NSFileWriteNoPermissionError
+                            || nsErr.code == NSFileReadNoPermissionError
+                            || (nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM)))
+                            || msg.contains("permission")
+                            || msg.contains("operation not permitted")
+                        if isPerm {
+                            remainingForSudo.append(pair)
+                        } else {
+                            nonPermError = error.localizedDescription
+                        }
+                    }
+                }
+
+                if remainingForSudo.isEmpty {
+                    if let nonPermError, movedCount == 0 {
+                        try? fm.removeItem(atPath: bundleFolderPath)
+                        return TrashResult(
+                            success: false,
+                            trashedCount: 0,
+                            skippedProtectedCount: skipped,
+                            bundleFolderPath: nil,
+                            error: nonPermError
+                        )
+                    }
+                    return TrashResult(
+                        success: true,
+                        trashedCount: movedCount,
+                        skippedProtectedCount: skipped,
+                        bundleFolderPath: bundleFolderPath,
+                        error: nil
+                    )
+                }
             }
+        } else {
+            remainingForSudo = movePairs
         }
 
+        // Only move items that still exist on disk (prevents partial-move retry failure!)
+        let stillExisting = remainingForSudo.filter { fm.fileExists(atPath: $0.source.path) || $0.source.isSymlink }
+        guard !stillExisting.isEmpty else {
+            return TrashResult(
+                success: movedCount > 0,
+                trashedCount: movedCount,
+                skippedProtectedCount: skipped,
+                bundleFolderPath: movedCount > 0 ? bundleFolderPath : nil,
+                error: movedCount > 0 ? nil : "No existing files to delete"
+            )
+        }
+
+        let sudoMvCommands = stillExisting.map { "/bin/mv \(shellQuote($0.source.path)) \(shellQuote($0.dest))" }
         let sudoMkdirCmd = "/bin/mkdir -p \(shellQuote(bundleFolderPath)) && /usr/sbin/chown \(getuid()):\(getgid()) \(shellQuote(bundleFolderPath))"
-        let sudoMoveChain = "\(sudoMkdirCmd) && \(mvCommands.joined(separator: " && "))"
+        let sudoMoveChain = "\(sudoMkdirCmd) && \(sudoMvCommands.joined(separator: " && "))"
         let sudoFullCommand: String
         if let preCommand, !preCommand.isEmpty {
             sudoFullCommand = "\(preCommand) ; \(sudoMoveChain)"
@@ -208,12 +260,12 @@ public final class TrashManager: Sendable {
 
         let sudoRes = sudoRunner.runPrivilegedShell(
             sudoFullCommand,
-            reason: "Privileges needed to move \(safeURLs.count) protected item(s) to Trash."
+            reason: "Privileges needed to move \(stillExisting.count) protected item(s) to Trash."
         )
         if sudoRes.success {
             return TrashResult(
                 success: true,
-                trashedCount: safeURLs.count,
+                trashedCount: movedCount + stillExisting.count,
                 skippedProtectedCount: skipped,
                 bundleFolderPath: bundleFolderPath,
                 error: nil
@@ -221,9 +273,9 @@ public final class TrashManager: Sendable {
         }
         return TrashResult(
             success: false,
-            trashedCount: 0,
+            trashedCount: movedCount,
             skippedProtectedCount: skipped,
-            bundleFolderPath: nil,
+            bundleFolderPath: movedCount > 0 ? bundleFolderPath : nil,
             error: sudoRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
@@ -246,24 +298,5 @@ public final class TrashManager: Sendable {
             return TrashResult(success: true, trashedCount: 0, skippedProtectedCount: 0, bundleFolderPath: nil, error: nil)
         }
         return moveToTrash(urls: children, bundleName: bundleName ?? URL(fileURLWithPath: expanded).lastPathComponent)
-    }
-
-    private func runDirectShell(_ command: String) -> (success: Bool, output: String) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", command]
-        let pipe = Pipe()
-        task.standardInput = FileHandle.nullDevice
-        task.standardOutput = pipe
-        task.standardError = pipe
-        do {
-            try task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            let out = String(data: data, encoding: .utf8) ?? ""
-            return (task.terminationStatus == 0, out)
-        } catch {
-            return (false, error.localizedDescription)
-        }
     }
 }

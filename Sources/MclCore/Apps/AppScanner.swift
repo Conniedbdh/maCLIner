@@ -135,29 +135,27 @@ public enum AppScanner {
         let targetFolders = folders ?? ConfigStore.shared.current.expandedAppFolders
         let caskTable = buildCaskLookupTable()
 
-        return await Task.detached(priority: .userInitiated) {
-            var appURLs: [URL] = []
+        let appURLs: [URL] = await Task.detached(priority: .userInitiated) {
+            var urls: [URL] = []
             var seenPaths = Set<String>()
             let fm = FileManager.default
 
             for folder in targetFolders {
                 let expanded = expandTilde(folder)
                 guard fm.fileExists(atPath: expanded) else { continue }
-                collectApps(in: expanded, depth: 0, maxDepth: 2, into: &appURLs, seen: &seenPaths)
+                collectApps(in: expanded, depth: 0, maxDepth: 2, into: &urls, seen: &seenPaths)
             }
-
-            var apps: [AppInfo] = []
-            apps.reserveCapacity(appURLs.count)
-
-            for url in appURLs {
-                if Task.isCancelled { break }
-                if let info = inspectApp(at: url, caskTable: caskTable) {
-                    apps.append(info)
-                }
-            }
-
-            return apps.sorted { $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }
+            return urls
         }.value
+
+        let inspected = await parallelMap(appURLs, maxConcurrency: 8) { url -> AppInfo? in
+            if Task.isCancelled { return nil }
+            return inspectApp(at: url, caskTable: caskTable)
+        }
+
+        return inspected
+            .compactMap { $0 }
+            .sorted { $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }
     }
 
     private static func collectApps(
@@ -316,11 +314,27 @@ public enum AppScanner {
                 results.append(contentsOf: icloud)
             }
 
-            let excludedNames: Set<String> = ["crashhandler", "crash handler", "electron"]
+            let excludedNames: Set<String> = [
+                "crashhandler", "crash handler", "electron", "applet", "droplet",
+                "helper", "agent", "daemon", "service", "launcher", "updater",
+                "installer", "uninstaller", "runner", "worker", "server", "client",
+                "python", "python3", "node", "nodejs", "ruby", "perl", "java",
+                "swift", "bash", "zsh", "ffmpeg", "ffprobe", "curl", "rsync",
+                "git", "ssh", "scp", "sqlite3", "openssl", "chrome", "chromium",
+                "cefhelper", "plugin", "extension", "monitor", "watchdog", "main",
+                "login", "loginhelper", "autoupdate", "sparkle", "sentry"
+            ]
+            let excludedExtensions: Set<String> = [
+                "sh", "py", "dylib", "so", "node", "plist", "json", "txt",
+                "dat", "pak", "nib", "icns", "png", "svg", "xml", "conf"
+            ]
             let macosPath = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/MacOS")
             if let files = try? FileManager.default.contentsOfDirectory(atPath: macosPath.path) {
                 for file in files where !file.hasPrefix(".") && file.count >= 5 {
-                    if !excludedNames.contains(file.lowercased()) && !results.contains(file) {
+                    let lower = file.lowercased()
+                    let ext = (lower as NSString).pathExtension
+                    if !ext.isEmpty && excludedExtensions.contains(ext) { continue }
+                    if !excludedNames.contains(lower) && !excludedNames.contains(file.pearFormat()) && !results.contains(file) {
                         results.append(file)
                     }
                 }

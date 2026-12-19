@@ -75,8 +75,7 @@ final class AppController {
             "м": "v", "М": "V",
             "и": "b", "И": "B",
             "т": "n", "Т": "N",
-            "ь": "m", "Ь": "M",
-            ".": "/"
+            "ь": "m", "Ь": "M"
         ]
         if let mapped = ruToEn[ch] {
             return .char(mapped)
@@ -85,13 +84,7 @@ final class AppController {
     }
 
     private func handleKey(_ rawKey: KeyEvent) async {
-        // 1. Ctrl+C always quits cleanly
-        if rawKey == .ctrlC {
-            shouldQuit = true
-            return
-        }
-
-        // 2. Inline text input receives raw characters (so Cyrillic search works natively)
+        // 1. Inline text input receives raw characters (so Cyrillic search works natively)
         if let inputMode = state.activeInput {
             await handleInlineInput(rawKey, mode: inputMode)
             return
@@ -115,13 +108,19 @@ final class AppController {
             return
         }
 
-        // 4. Settings modal overlay
+        // 4. Help modal overlay
+        if state.showHelp {
+            handleHelpKey(key)
+            return
+        }
+
+        // 5. Settings modal overlay
         if state.showSettings {
             handleSettingsKey(key)
             return
         }
 
-        // 5. Brew package detail popup
+        // 6. Brew package detail popup
         if state.activeTab == .homebrew, state.activeBrewDetail != nil {
             if key == .escape || key == .left || key == .char("q") || key == .char("Q") {
                 state.activeBrewDetail = nil
@@ -129,7 +128,7 @@ final class AppController {
             return
         }
 
-        // 6. Global quit / settings / filter / refresh
+        // 7. Global quit / help / settings / refresh
         switch key {
         case .char("q"), .char("Q"):
             if state.activeTab == .apps, state.activeAppDetail != nil {
@@ -140,15 +139,14 @@ final class AppController {
                 shouldQuit = true
             }
             return
+        case .char("h"), .char("H"):
+            state.showHelp = true
+            return
         case .char("s"), .char("S"):
             state.showSettings = true
             state.settingsCursor = 0
             return
-        case .char("/"):
-            state.activeInput = .filter
-            state.inputDraft = state.currentFilter
-            return
-        case .char("r"), .char("R"), .ctrlR:
+        case .char("r"), .char("R"):
             triggerLoadForCurrentTab(force: true)
             return
         case .tab:
@@ -159,20 +157,13 @@ final class AppController {
             let prevRaw = (state.activeTab.rawValue - 1 + MclTab.allCases.count) % MclTab.allCases.count
             switchTab(MclTab(rawValue: prevRaw) ?? .apps)
             return
-        case .char("1"): switchTab(.apps); return
-        case .char("2"): switchTab(.homebrew); return
-        case .char("3"): switchTab(.orphaned); return
-        case .char("4"): switchTab(.dev); return
-        case .char("5"): switchTab(.plugins); return
-        case .char("6"): switchTab(.pkgs); return
-        case .char("7"): switchTab(.services); return
         default:
             break
         }
 
-        // 7. Navigation & List Actions
+        // 8. Navigation & List Actions
         let count = currentVisibleRowCount()
-        let viewportH = max(3, terminal.currentSize().height - 8)
+        let viewportH = listGeometry(for: terminal.currentSize().height).height
 
         switch key {
         case .up, .char("k"):
@@ -185,32 +176,8 @@ final class AppController {
                 state.currentCursor = min(count - 1, state.currentCursor + 1)
                 state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
             }
-        case .pageUp:
-            if count > 0 {
-                state.currentCursor = max(0, state.currentCursor - max(1, viewportH - 2))
-                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
-            }
-        case .pageDown:
-            if count > 0 {
-                state.currentCursor = min(count - 1, state.currentCursor + max(1, viewportH - 2))
-                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
-            }
-        case .home:
-            state.currentCursor = 0
-            state.currentScroll = 0
-        case .end:
-            if count > 0 {
-                state.currentCursor = count - 1
-                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
-            }
         case .escape, .left:
-            if !state.currentFilter.isEmpty {
-                state.currentFilter = ""
-                state.currentCursor = 0
-                state.currentScroll = 0
-            } else {
-                exitDrillDown()
-            }
+            exitDrillDown()
         case .space:
             toggleSelectionAtCursor()
         case .char("a"), .char("A"):
@@ -227,11 +194,6 @@ final class AppController {
     private func handleInlineInput(_ key: KeyEvent, mode: InlineInputPurpose) async {
         switch key {
         case .escape:
-            if mode == .filter {
-                state.currentFilter = ""
-                state.currentCursor = 0
-                state.currentScroll = 0
-            }
             state.activeInput = nil
             state.inputDraft = ""
         case .enter:
@@ -239,10 +201,6 @@ final class AppController {
             state.activeInput = nil
             state.inputDraft = ""
             switch mode {
-            case .filter:
-                state.currentFilter = draft
-                state.currentCursor = 0
-                state.currentScroll = 0
             case .brewSearch:
                 if !draft.isEmpty {
                     state.brewSubTab = .catalog
@@ -275,26 +233,20 @@ final class AppController {
         case .backspace:
             if !state.inputDraft.isEmpty {
                 state.inputDraft.removeLast()
-                if mode == .filter {
-                    state.currentFilter = state.inputDraft
-                    state.currentCursor = 0
-                    state.currentScroll = 0
-                }
             }
         case .space:
             state.inputDraft.append(" ")
-            if mode == .filter {
-                state.currentFilter = state.inputDraft
-                state.currentCursor = 0
-                state.currentScroll = 0
-            }
         case .char(let ch):
             state.inputDraft.append(ch)
-            if mode == .filter {
-                state.currentFilter = state.inputDraft
-                state.currentCursor = 0
-                state.currentScroll = 0
-            }
+        default:
+            break
+        }
+    }
+
+    private func handleHelpKey(_ key: KeyEvent) {
+        switch key {
+        case .escape, .char("h"), .char("H"), .char("q"), .char("Q"):
+            state.showHelp = false
         default:
             break
         }
@@ -345,8 +297,13 @@ final class AppController {
         switch state.activeTab {
         case .homebrew:
             switch key {
-            case .char("m"), .char("M"):
+            case .char("m"):
                 state.brewSubTab = state.brewSubTab.nextMainMode()
+                state.cursors[.homebrew] = 0
+                state.scrolls[.homebrew] = 0
+                state.selectedBrewIds.removeAll()
+            case .char("M"):
+                state.brewSubTab = state.brewSubTab.prevMainMode()
                 state.cursors[.homebrew] = 0
                 state.scrolls[.homebrew] = 0
                 state.selectedBrewIds.removeAll()
@@ -360,7 +317,7 @@ final class AppController {
                 }
             case .char("u"):
                 if state.brewSubTab == .installed {
-                    let list = state.filteredBrewPackages
+                    let list = state.brewPackages
                     guard list.indices.contains(state.currentCursor) else { return }
                     let pkg = list[state.currentCursor]
                     await runBusy("Upgrading \(pkg.name)...") {
@@ -378,7 +335,7 @@ final class AppController {
                 }
             case .char("p"), .char("P"):
                 if state.brewSubTab == .installed {
-                    let list = state.filteredBrewPackages
+                    let list = state.brewPackages
                     guard list.indices.contains(state.currentCursor) else { return }
                     let pkg = list[state.currentCursor]
                     await runBusy("\(pkg.isPinned ? "Unpinning" : "Pinning") \(pkg.name)...") {
@@ -393,8 +350,14 @@ final class AppController {
 
         case .dev:
             switch key {
-            case .char("m"), .char("M"):
+            case .char("m"):
                 state.devMode = state.devMode.next()
+                state.cursors[.dev] = 0
+                state.scrolls[.dev] = 0
+                state.selectedDevIds.removeAll()
+                await loadDevSubModeIfNeeded()
+            case .char("M"):
+                state.devMode = state.devMode.prev()
                 state.cursors[.dev] = 0
                 state.scrolls[.dev] = 0
                 state.selectedDevIds.removeAll()
@@ -428,7 +391,7 @@ final class AppController {
 
         case .pkgs:
             if key == .char("f") || key == .char("F"), state.activePkgDetail == nil {
-                let list = state.filteredPkgs
+                let list = state.pkgs
                 guard list.indices.contains(state.currentCursor) else { return }
                 let pkg = list[state.currentCursor]
                 guard !pkg.isProtected else {
@@ -449,12 +412,8 @@ final class AppController {
 
         case .services:
             switch key {
-            case .char("f"), .char("F"):
-                state.serviceFilter = state.serviceFilter.next()
-                state.cursors[.services] = 0
-                state.scrolls[.services] = 0
             case .char("l"), .char("L"):
-                let list = state.filteredServices
+                let list = state.services
                 guard list.indices.contains(state.currentCursor) else { return }
                 let svc = list[state.currentCursor]
                 let action = svc.isLoaded ? "Unloading" : "Loading"
@@ -539,7 +498,7 @@ final class AppController {
         state.apps = scanned
         state.appsLoaded = true
         state.appsLoading = false
-        clampCursor(for: .apps, count: state.filteredApps.count)
+        clampCursor(for: .apps, count: state.apps.count)
     }
 
     private func loadHomebrew(force: Bool) async {
@@ -581,7 +540,7 @@ final class AppController {
         state.orphans = await scanner.scan()
         state.orphansLoaded = true
         state.orphansLoading = false
-        clampCursor(for: .orphaned, count: state.filteredOrphans.count)
+        clampCursor(for: .orphaned, count: state.orphans.count)
     }
 
     private func loadDev(force: Bool) async {
@@ -619,7 +578,7 @@ final class AppController {
         state.plugins = await PluginScanner.scan()
         state.pluginsLoaded = true
         state.pluginsLoading = false
-        clampCursor(for: .plugins, count: state.filteredPlugins.count)
+        clampCursor(for: .plugins, count: state.plugins.count)
     }
 
     private func loadPkgs(force: Bool) async {
@@ -628,7 +587,7 @@ final class AppController {
         state.pkgs = await PKGManager.listPackages()
         state.pkgsLoaded = true
         state.pkgsLoading = false
-        clampCursor(for: .pkgs, count: state.filteredPkgs.count)
+        clampCursor(for: .pkgs, count: state.pkgs.count)
     }
 
     private func loadServices(force: Bool) async {
@@ -637,7 +596,7 @@ final class AppController {
         state.services = await ServiceScanner.scan()
         state.servicesLoaded = true
         state.servicesLoading = false
-        clampCursor(for: .services, count: state.filteredServices.count)
+        clampCursor(for: .services, count: state.services.count)
     }
 
     private func clampCursor(for tab: MclTab, count: Int) {
@@ -652,13 +611,13 @@ final class AppController {
         switch state.activeTab {
         case .apps:
             if state.activeAppDetail != nil {
-                let files = state.filteredAppDetailFiles
+                let files = state.appDetailFiles
                 guard files.indices.contains(cur) else { return }
                 let item = files[cur]
                 if item.isProtected { state.setStatus("Protected item cannot be selected", isError: true); return }
                 toggleSet(&state.appDetailSelectedIds, id: item.id)
             } else {
-                let list = state.filteredApps
+                let list = state.apps
                 guard list.indices.contains(cur) else { return }
                 let app = list[cur]
                 if app.isRestricted { state.setStatus("Protected system/self app", isError: true); return }
@@ -666,14 +625,14 @@ final class AppController {
             }
         case .homebrew:
             if state.brewSubTab == .installed {
-                let list = state.filteredBrewPackages
+                let list = state.brewPackages
                 guard list.indices.contains(cur) else { return }
                 let pkg = list[cur]
                 if pkg.isSelfProtected { state.setStatus("Blocked: [🔒 self] protected package", isError: true); return }
                 toggleSet(&state.selectedBrewIds, id: pkg.id)
             }
         case .orphaned:
-            let list = state.filteredOrphans
+            let list = state.orphans
             guard list.indices.contains(cur) else { return }
             let item = list[cur]
             if item.isProtected { state.setStatus("Protected path cannot be selected", isError: true); return }
@@ -681,15 +640,15 @@ final class AppController {
         case .dev:
             switch state.devMode {
             case .caches:
-                let list = state.filteredDevPaths
+                let list = state.devPaths
                 guard list.indices.contains(cur) else { return }
                 toggleSet(&state.selectedDevIds, id: list[cur].id)
             case .workspaces:
-                let list = state.filteredDevWorkspaces
+                let list = state.devWorkspaces
                 guard list.indices.contains(cur) else { return }
                 toggleSet(&state.selectedDevIds, id: list[cur].id)
             case .pip:
-                let list = state.filteredDevPip
+                let list = state.devPipPackages
                 guard list.indices.contains(cur) else { return }
                 let pkg = list[cur]
                 if pkg.isProtected {
@@ -699,27 +658,27 @@ final class AppController {
                 toggleSet(&state.selectedDevIds, id: pkg.id)
             }
         case .plugins:
-            let list = state.filteredPlugins
+            let list = state.plugins
             guard list.indices.contains(cur) else { return }
             let item = list[cur]
             if item.isProtected { state.setStatus("Protected plugin", isError: true); return }
             toggleSet(&state.selectedPluginIds, id: item.id)
         case .pkgs:
             if state.activePkgDetail != nil {
-                let list = state.filteredPkgBomFiles
+                let list = state.pkgBomFiles
                 guard list.indices.contains(cur) else { return }
                 let path = list[cur]
                 if !TrashManager.shared.isSafeToDelete(path) { state.setStatus("Protected path", isError: true); return }
                 toggleSet(&state.pkgBomSelectedPaths, id: path)
             } else {
-                let list = state.filteredPkgs
+                let list = state.pkgs
                 guard list.indices.contains(cur) else { return }
                 let pkg = list[cur]
                 if pkg.isProtected { state.setStatus("Blocked: [🔒 self] protected PKG", isError: true); return }
                 toggleSet(&state.selectedPkgIds, id: pkg.id)
             }
         case .services:
-            let list = state.filteredServices
+            let list = state.services
             guard list.indices.contains(cur) else { return }
             let svc = list[cur]
             if !svc.canRemove { state.setStatus("Service cannot be removed directly", isError: true); return }
@@ -731,43 +690,43 @@ final class AppController {
         switch state.activeTab {
         case .apps:
             if state.activeAppDetail != nil {
-                let safeIds = Set(state.filteredAppDetailFiles.filter { !$0.isProtected }.map(\.id))
+                let safeIds = Set(state.appDetailFiles.filter { !$0.isProtected }.map(\.id))
                 state.appDetailSelectedIds = state.appDetailSelectedIds == safeIds ? [] : safeIds
             } else {
-                let safeIds = Set(state.filteredApps.filter { !$0.isRestricted }.map(\.id))
+                let safeIds = Set(state.apps.filter { !$0.isRestricted }.map(\.id))
                 state.selectedAppIds = state.selectedAppIds == safeIds ? [] : safeIds
             }
         case .homebrew:
             if state.brewSubTab == .installed {
-                let safeIds = Set(state.filteredBrewPackages.filter { !$0.isSelfProtected }.map(\.id))
+                let safeIds = Set(state.brewPackages.filter { !$0.isSelfProtected }.map(\.id))
                 state.selectedBrewIds = state.selectedBrewIds == safeIds ? [] : safeIds
             }
         case .orphaned:
-            let safeIds = Set(state.filteredOrphans.filter { !$0.isProtected }.map(\.id))
+            let safeIds = Set(state.orphans.filter { !$0.isProtected }.map(\.id))
             state.selectedOrphanIds = state.selectedOrphanIds == safeIds ? [] : safeIds
         case .dev:
             switch state.devMode {
             case .caches:
                 // Only select safe caches (never userData — matching fork safety!)
-                let safeIds = Set(state.filteredDevPaths.filter { $0.category == .cache }.map(\.id))
+                let safeIds = Set(state.devPaths.filter { $0.category == .cache }.map(\.id))
                 state.selectedDevIds = state.selectedDevIds == safeIds ? [] : safeIds
             case .workspaces:
-                let ids = Set(state.filteredDevWorkspaces.map(\.id))
+                let ids = Set(state.devWorkspaces.map(\.id))
                 state.selectedDevIds = state.selectedDevIds == ids ? [] : ids
             case .pip:
-                let ids = Set(state.filteredDevPip.filter { !$0.isProtected }.map(\.id))
+                let ids = Set(state.devPipPackages.filter { !$0.isProtected }.map(\.id))
                 state.selectedDevIds = state.selectedDevIds == ids ? [] : ids
             }
         case .plugins:
-            let safeIds = Set(state.filteredPlugins.filter { !$0.isProtected }.map(\.id))
+            let safeIds = Set(state.plugins.filter { !$0.isProtected }.map(\.id))
             state.selectedPluginIds = state.selectedPluginIds == safeIds ? [] : safeIds
         case .pkgs:
             if state.activePkgDetail != nil {
-                let safe = Set(state.filteredPkgBomFiles.filter { TrashManager.shared.isSafeToDelete($0) })
+                let safe = Set(state.pkgBomFiles.filter { TrashManager.shared.isSafeToDelete($0) })
                 state.pkgBomSelectedPaths = state.pkgBomSelectedPaths == safe ? [] : safe
             }
         case .services:
-            let safeIds = Set(state.filteredServices.filter(\.canRemove).map(\.id))
+            let safeIds = Set(state.services.filter(\.canRemove).map(\.id))
             state.selectedServiceIds = state.selectedServiceIds == safeIds ? [] : safeIds
         }
     }
@@ -780,7 +739,7 @@ final class AppController {
                 toggleSelectionAtCursor()
                 return
             }
-            let list = state.filteredApps
+            let list = state.apps
             guard list.indices.contains(cur) else { return }
             let app = list[cur]
             state.activeAppDetail = app
@@ -801,11 +760,11 @@ final class AppController {
         case .homebrew:
             switch state.brewSubTab {
             case .installed:
-                let list = state.filteredBrewPackages
+                let list = state.brewPackages
                 guard list.indices.contains(cur) else { return }
                 state.activeBrewDetail = list[cur]
             case .catalog:
-                let list = state.filteredBrewCatalog
+                let list = state.brewCatalogResults
                 guard list.indices.contains(cur) else { return }
                 let pkg = list[cur]
                 guard !pkg.isInstalled else {
@@ -872,7 +831,7 @@ final class AppController {
                 toggleSelectionAtCursor()
                 return
             }
-            let list = state.filteredPkgs
+            let list = state.pkgs
             guard list.indices.contains(cur) else { return }
             let pkg = list[cur]
             state.activePkgDetail = pkg
@@ -978,7 +937,7 @@ final class AppController {
                     }
                 }
             } else if state.brewSubTab == .taps {
-                let list = state.filteredBrewTaps
+                let list = state.brewTaps
                 guard list.indices.contains(state.currentCursor) else { return }
                 let tap = list[state.currentCursor]
                 guard !tap.isSelfProtected else { state.setStatus("Protected tap [🔒 self]", isError: true); return }
@@ -1004,7 +963,7 @@ final class AppController {
                         let deletedIds = Set(targets.map(\.id))
                         self.state.orphans.removeAll { deletedIds.contains($0.id) }
                         self.state.selectedOrphanIds.removeAll()
-                        self.clampCursor(for: .orphaned, count: self.state.filteredOrphans.count)
+                        self.clampCursor(for: .orphaned, count: self.state.orphans.count)
                         self.state.setStatus("Moved \(res.trashedCount) orphaned item(s) to Trash ✓")
                     } else {
                         self.state.setStatus(res.error ?? "Trash failed", isError: true)
@@ -1044,7 +1003,7 @@ final class AppController {
             case .pip:
                 let targets = selectedOrFocusedPip()
                 guard !targets.isEmpty else {
-                    let list = state.filteredDevPip
+                    let list = state.devPipPackages
                     if list.indices.contains(state.currentCursor), list[state.currentCursor].isProtected {
                         let reason = list[state.currentCursor].protectionReason ?? "system"
                         state.setStatus("Blocked: bundled with \(reason) (read-only)", isError: true)
@@ -1074,7 +1033,7 @@ final class AppController {
                         let ids = Set(targets.map(\.id))
                         self.state.plugins.removeAll { ids.contains($0.id) }
                         self.state.selectedPluginIds.removeAll()
-                        self.clampCursor(for: .plugins, count: self.state.filteredPlugins.count)
+                        self.clampCursor(for: .plugins, count: self.state.plugins.count)
                         self.state.setStatus("Moved \(res.trashedCount) plugin(s) to Trash ✓")
                     } else {
                         self.state.setStatus(res.error ?? "Failed", isError: true)
@@ -1132,7 +1091,7 @@ final class AppController {
                                 }
                             }
                             self.state.selectedPkgIds.removeAll()
-                            self.clampCursor(for: .pkgs, count: self.state.filteredPkgs.count)
+                            self.clampCursor(for: .pkgs, count: self.state.pkgs.count)
                             if okCount > 0 {
                                 self.state.setStatus("Uninstalled \(okCount)/\(targets.count) PKG(s) to Trash ✓")
                             } else {
@@ -1202,7 +1161,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedApps() -> [AppInfo] {
-        let list = state.filteredApps
+        let list = state.apps
         let selected = list.filter { state.selectedAppIds.contains($0.id) && !$0.isRestricted }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor), !list[state.currentCursor].isRestricted {
@@ -1212,7 +1171,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedBrewPackages() -> [BrewPackage] {
-        let list = state.filteredBrewPackages
+        let list = state.brewPackages
         let selected = list.filter { state.selectedBrewIds.contains($0.id) }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor) { return [list[state.currentCursor]] }
@@ -1220,7 +1179,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedOrphans() -> [OrphanItem] {
-        let list = state.filteredOrphans
+        let list = state.orphans
         let selected = list.filter { state.selectedOrphanIds.contains($0.id) && !$0.isProtected }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor), !list[state.currentCursor].isProtected {
@@ -1230,7 +1189,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedDevPaths() -> [DevPathItem] {
-        let list = state.filteredDevPaths
+        let list = state.devPaths
         let selected = list.filter { state.selectedDevIds.contains($0.id) }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor) { return [list[state.currentCursor]] }
@@ -1238,7 +1197,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedWorkspaces() -> [OrphanedWorkspaceItem] {
-        let list = state.filteredDevWorkspaces
+        let list = state.devWorkspaces
         let selected = list.filter { state.selectedDevIds.contains($0.id) }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor) { return [list[state.currentCursor]] }
@@ -1246,7 +1205,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedPip() -> [PipPackageItem] {
-        let list = state.filteredDevPip
+        let list = state.devPipPackages
         let selected = list.filter { state.selectedDevIds.contains($0.id) && !$0.isProtected }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor), !list[state.currentCursor].isProtected {
@@ -1256,7 +1215,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedPlugins() -> [PluginItem] {
-        let list = state.filteredPlugins
+        let list = state.plugins
         let selected = list.filter { state.selectedPluginIds.contains($0.id) && !$0.isProtected }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor), !list[state.currentCursor].isProtected {
@@ -1266,7 +1225,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedPkgs() -> [PKGInfo] {
-        let list = state.filteredPkgs
+        let list = state.pkgs
         let selected = list.filter { state.selectedPkgIds.contains($0.id) && !$0.isProtected }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor), !list[state.currentCursor].isProtected {
@@ -1276,7 +1235,7 @@ final class AppController {
     }
 
     private func selectedOrFocusedServices() -> [LaunchServiceItem] {
-        let list = state.filteredServices
+        let list = state.services
         let selected = list.filter { state.selectedServiceIds.contains($0.id) && $0.canRemove }
         if !selected.isEmpty { return selected }
         if list.indices.contains(state.currentCursor), list[state.currentCursor].canRemove {
@@ -1287,28 +1246,78 @@ final class AppController {
 
     // MARK: - Rendering
 
+    private struct TabRenderData {
+        let leftInfo: String
+        let rightInfo: String
+        let rows: [ListRow]
+        let isLoading: Bool
+        let loadingMsg: String
+        let emptyMsg: String
+        let contextTitle: String
+        let contextualHints: [ControlHint]
+    }
+
+    private static let globalControlHints: [ControlHint] = [
+        ControlHint("Tab / Shift+Tab", "Switch tabs"),
+        ControlHint("↑↓ / j k", "Move cursor"),
+        ControlHint("Space", "Toggle selection"),
+        ControlHint("a", "Select / deselect all safe items"),
+        ControlHint("r", "Refresh current tab"),
+        ControlHint("s", "Open Settings"),
+        ControlHint("h", "Open / close Controls menu"),
+        ControlHint("q", "Back / Quit")
+    ]
+
+    private func currentSubTabs() -> (tabs: [String], activeIndex: Int)? {
+        switch state.activeTab {
+        case .homebrew:
+            guard state.brewInstalled else { return nil }
+            switch state.brewSubTab {
+            case .installed:
+                return ([BrewSubTab.installed.title, BrewSubTab.taps.title, BrewSubTab.maintenance.title], 0)
+            case .taps:
+                return ([BrewSubTab.installed.title, BrewSubTab.taps.title, BrewSubTab.maintenance.title], 1)
+            case .maintenance:
+                return ([BrewSubTab.installed.title, BrewSubTab.taps.title, BrewSubTab.maintenance.title], 2)
+            case .catalog:
+                return ([BrewSubTab.installed.title, BrewSubTab.taps.title, BrewSubTab.maintenance.title, BrewSubTab.catalog.title], 3)
+            }
+        case .dev:
+            return (DevSubMode.allCases.map(\.title), state.devMode.rawValue)
+        default:
+            return nil
+        }
+    }
+
+    private func listGeometry(for terminalHeight: Int) -> (y: Int, height: Int) {
+        if currentSubTabs() != nil {
+            return (y: 6, height: max(3, terminalHeight - 7))
+        }
+        return (y: 4, height: max(3, terminalHeight - 5))
+    }
+
     private func currentVisibleRowCount() -> Int {
         switch state.activeTab {
         case .apps:
-            return state.activeAppDetail != nil ? state.filteredAppDetailFiles.count : state.filteredApps.count
+            return state.activeAppDetail != nil ? state.appDetailFiles.count : state.apps.count
         case .homebrew:
             switch state.brewSubTab {
-            case .installed: return state.filteredBrewPackages.count
-            case .catalog: return state.filteredBrewCatalog.count
-            case .taps: return state.filteredBrewTaps.count
+            case .installed: return state.brewPackages.count
+            case .catalog: return state.brewCatalogResults.count
+            case .taps: return state.brewTaps.count
             case .maintenance: return AppStateModel.maintenanceActions.count
             }
-        case .orphaned: return state.filteredOrphans.count
+        case .orphaned: return state.orphans.count
         case .dev:
             switch state.devMode {
-            case .caches: return state.filteredDevPaths.count
-            case .workspaces: return state.filteredDevWorkspaces.count
-            case .pip: return state.filteredDevPip.count
+            case .caches: return state.devPaths.count
+            case .workspaces: return state.devWorkspaces.count
+            case .pip: return state.devPipPackages.count
             }
-        case .plugins: return state.filteredPlugins.count
+        case .plugins: return state.plugins.count
         case .pkgs:
-            return state.activePkgDetail != nil ? state.filteredPkgBomFiles.count : state.filteredPkgs.count
-        case .services: return state.filteredServices.count
+            return state.activePkgDetail != nil ? state.pkgBomFiles.count : state.pkgs.count
+        case .services: return state.services.count
         }
     }
 
@@ -1324,59 +1333,60 @@ final class AppController {
             version: MclMeta.version
         )
 
-        let globalControls = "\"1-7\"/\"Tab\" Tabs | \"↑↓\" Move | \"Space\" Select | \"a\" All | \"/\" Filter | \"r\" Refresh | \"s\" Settings | \"q\" Quit"
+        let tabData = buildTabRenderData()
+        let subTabs = currentSubTabs()
+        let geom = listGeometry(for: size.height)
+        let listY = geom.y
+        let listH = geom.height
 
-        let listY = 6
-        let listH = max(3, size.height - 8)
-        let (leftInfo, rightInfo, rows, isLoading, loadingMsg, emptyMsg, contextualControls) = buildTabRenderData()
-
-        // Row 2: Situational controls for active tab/mode (white text + dark ` | `)
-        TUIWidgets.drawHintBar(into: buf, y: 2, hints: contextualControls, bg: .default)
-        // Row 3: Divider
-        buf.write(x: 0, y: 3, text: String(repeating: "─", count: size.width), style: CellStyle(fg: Theme.border))
-
-        // Inline input overrides sub-header if searching brew / adding tap
-        let filterDisplay: String
-        let isFilterActive: Bool
-        if state.activeInput == .filter {
-            filterDisplay = state.inputDraft
-            isFilterActive = true
-        } else if state.activeInput == .brewSearch {
-            filterDisplay = "brew search: \(state.inputDraft)"
-            isFilterActive = true
-        } else if state.activeInput == .brewAddTap {
-            filterDisplay = "brew tap: \(state.inputDraft)"
-            isFilterActive = true
-        } else {
-            filterDisplay = state.currentFilter
-            isFilterActive = false
+        var nextY = 2
+        if let subTabs {
+            TUIWidgets.drawSubTabBar(into: buf, y: nextY, tabs: subTabs.tabs, activeIndex: subTabs.activeIndex)
+            nextY += 1
+            buf.write(x: 0, y: nextY, text: String(repeating: "─", count: size.width), style: CellStyle(fg: Theme.border))
+            nextY += 1
         }
 
-        // Row 4: Sub-header / active view info / filter bar (normal white text)
+        // Inline input overrides sub-header if searching brew / adding tap
+        let inputDisplay: String
+        let isInputActive: Bool
+        if state.activeInput == .brewSearch {
+            inputDisplay = "brew search: \(state.inputDraft)"
+            isInputActive = true
+        } else if state.activeInput == .brewAddTap {
+            inputDisplay = "brew tap: \(state.inputDraft)"
+            isInputActive = true
+        } else {
+            inputDisplay = ""
+            isInputActive = false
+        }
+
+        // Sub-header / active view info / inline input
         TUIWidgets.drawSubHeader(
             into: buf,
-            y: 4,
-            leftInfo: leftInfo,
-            filterText: filterDisplay,
-            isFiltering: isFilterActive,
-            rightInfo: rightInfo
+            y: nextY,
+            leftInfo: tabData.leftInfo,
+            inputText: inputDisplay,
+            isInputActive: isInputActive,
+            rightInfo: tabData.rightInfo
         )
-        // Row 5: Divider before list
-        buf.write(x: 0, y: 5, text: String(repeating: "─", count: size.width), style: CellStyle(fg: Theme.border))
+        nextY += 1
+        // Divider before list
+        buf.write(x: 0, y: nextY, text: String(repeating: "─", count: size.width), style: CellStyle(fg: Theme.border))
 
-        let clampedCursor = rows.isEmpty ? 0 : min(state.currentCursor, rows.count - 1)
-        let adjustedScroll = TUIWidgets.adjustScroll(cursor: clampedCursor, scrollOffset: state.currentScroll, viewportHeight: listH, totalCount: rows.count)
+        let clampedCursor = tabData.rows.isEmpty ? 0 : min(state.currentCursor, tabData.rows.count - 1)
+        let adjustedScroll = TUIWidgets.adjustScroll(cursor: clampedCursor, scrollOffset: state.currentScroll, viewportHeight: listH, totalCount: tabData.rows.count)
 
         TUIWidgets.drawVirtualList(
             into: buf,
             y: listY,
             height: listH,
-            rows: rows,
+            rows: tabData.rows,
             cursor: clampedCursor,
             scrollOffset: adjustedScroll,
-            emptyMessage: emptyMsg,
-            isLoading: isLoading,
-            loadingMessage: loadingMsg,
+            emptyMessage: tabData.emptyMsg,
+            isLoading: tabData.isLoading,
+            loadingMessage: tabData.loadingMsg,
             tick: tick
         )
 
@@ -1397,6 +1407,16 @@ final class AppController {
             )
         }
 
+        // Overlay Controls / Help modal if open
+        if state.showHelp {
+            TUIWidgets.drawHelpModal(
+                into: buf,
+                contextTitle: tabData.contextTitle,
+                contextualHints: tabData.contextualHints,
+                globalHints: Self.globalControlHints
+            )
+        }
+
         TUIWidgets.drawBottomBar(
             into: buf,
             confirm: state.pendingConfirm?.prompt,
@@ -1404,20 +1424,19 @@ final class AppController {
             statusIsError: state.statusIsError,
             isBusy: state.isBusy,
             busyText: state.busyText,
-            globalHints: globalControls,
             tick: tick
         )
 
         renderer.flush(buf, to: terminal, forceFull: forceFull)
     }
 
-    private func buildTabRenderData() -> (String, String, [ListRow], Bool, String, String, String) {
+    private func buildTabRenderData() -> TabRenderData {
         let sensitivity = ConfigStore.shared.current.searchSensitivity.displayName
 
         switch state.activeTab {
         case .apps:
             if let app = state.activeAppDetail {
-                let files = state.filteredAppDetailFiles
+                let files = state.appDetailFiles
                 let selSize = files.filter { state.appDetailSelectedIds.contains($0.id) }.reduce(Int64(0)) { $0 + $1.size }
                 let rows = files.map { file in
                     ListRow(
@@ -1431,17 +1450,22 @@ final class AppController {
                         isProtected: file.isProtected
                     )
                 }
-                return (
-                    "← \(app.appName) (\(app.bundleIdentifier)) · \(sensitivity)",
-                    "\(state.appDetailSelectedIds.count)/\(files.count) selected · \(formatBytes(selSize))",
-                    rows,
-                    state.appDetailLoading,
-                    "Scanning files for \(app.appName)...",
-                    "No related files found.",
-                    "\"Esc\"/\"←\" Back | \"d\" Trash Selected"
+                return TabRenderData(
+                    leftInfo: "← \(app.appName) (\(app.bundleIdentifier)) · \(sensitivity)",
+                    rightInfo: "\(state.appDetailSelectedIds.count)/\(files.count) selected · \(formatBytes(selSize))",
+                    rows: rows,
+                    isLoading: state.appDetailLoading,
+                    loadingMsg: "Scanning files for \(app.appName)...",
+                    emptyMsg: "No related files found.",
+                    contextTitle: "Apps · Files",
+                    contextualHints: [
+                        ControlHint("Esc / ←", "Back to Apps list"),
+                        ControlHint("Enter / Space", "Toggle file selection"),
+                        ControlHint("d / Backspace", "Move selected files to Trash")
+                    ]
                 )
             } else {
-                let list = state.filteredApps
+                let list = state.apps
                 let totalSize = list.reduce(Int64(0)) { $0 + $1.bundleSize }
                 let rows = list.map { app in
                     let badge: String
@@ -1472,33 +1496,40 @@ final class AppController {
                         isDrillable: true
                     )
                 }
-                return (
-                    "\(list.count) apps · Mode: \(sensitivity)",
-                    "Total: \(formatBytes(totalSize))",
-                    rows,
-                    state.appsLoading,
-                    "Scanning installed applications...",
-                    "No applications found in configured folders.",
-                    "\"Enter\"/\"→\" Files | \"d\" Uninstall"
+                return TabRenderData(
+                    leftInfo: "\(list.count) apps · Mode: \(sensitivity)",
+                    rightInfo: "Total: \(formatBytes(totalSize))",
+                    rows: rows,
+                    isLoading: state.appsLoading,
+                    loadingMsg: "Scanning installed applications...",
+                    emptyMsg: "No applications found in configured folders.",
+                    contextTitle: "Apps",
+                    contextualHints: [
+                        ControlHint("Enter / →", "Inspect related files"),
+                        ControlHint("d / Backspace", "Uninstall selected app(s) to Trash")
+                    ]
                 )
             }
 
         case .homebrew:
             if !state.brewInstalled {
-                return (
-                    "Homebrew not detected",
-                    "",
-                    [],
-                    false,
-                    "",
-                    "Homebrew is not installed (/opt/homebrew/bin/brew not found). Install from https://brew.sh",
-                    "Homebrew not installed — install from https://brew.sh"
+                return TabRenderData(
+                    leftInfo: "Homebrew not detected",
+                    rightInfo: "",
+                    rows: [],
+                    isLoading: false,
+                    loadingMsg: "",
+                    emptyMsg: "Homebrew is not installed (/opt/homebrew/bin/brew not found). Install from https://brew.sh",
+                    contextTitle: "Homebrew",
+                    contextualHints: [
+                        ControlHint("—", "Homebrew not installed — install from https://brew.sh")
+                    ]
                 )
             }
             let modeHeader = state.brewSubTab.title
             switch state.brewSubTab {
             case .installed:
-                let list = state.filteredBrewPackages
+                let list = state.brewPackages
                 let rows = list.map { pkg in
                     let badge: String
                     let color: ANSIColor
@@ -1528,17 +1559,25 @@ final class AppController {
                         isDrillable: true
                     )
                 }
-                return (
-                    "\(modeHeader) · \(list.count) package(s)",
-                    "\(state.brewMaintenance.installedFormulaCount)F / \(state.brewMaintenance.installedCaskCount)C · \(state.brewMaintenance.outdatedCount) outdated",
-                    rows,
-                    state.brewLoading,
-                    "Loading Homebrew packages...",
-                    "No Homebrew packages installed.",
-                    "\"m\" Submode | \"i\" Search | \"Enter\" Details | \"u\" Upgrade | \"U\" Upgrade All | \"p\" Pin | \"d\" Uninstall"
+                return TabRenderData(
+                    leftInfo: "\(list.count) package(s)",
+                    rightInfo: "\(state.brewMaintenance.installedFormulaCount)F / \(state.brewMaintenance.installedCaskCount)C · \(state.brewMaintenance.outdatedCount) outdated",
+                    rows: rows,
+                    isLoading: state.brewLoading,
+                    loadingMsg: "Loading Homebrew packages...",
+                    emptyMsg: "No Homebrew packages installed.",
+                    contextTitle: "Homebrew · \(modeHeader)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("i", "Search & install from catalog"),
+                        ControlHint("Enter / →", "View package details"),
+                        ControlHint("u / U", "Upgrade package / Upgrade all"),
+                        ControlHint("p", "Pin / unpin formula"),
+                        ControlHint("d / Backspace", "Uninstall selected package(s)")
+                    ]
                 )
             case .catalog:
-                let list = state.filteredBrewCatalog
+                let list = state.brewCatalogResults
                 let rows = list.map { pkg in
                     ListRow(
                         id: pkg.id,
@@ -1549,17 +1588,23 @@ final class AppController {
                         badgeColor: pkg.isInstalled ? Theme.accent : (pkg.isCask ? Theme.blue : Theme.cyan)
                     )
                 }
-                return (
-                    "\(modeHeader) · \(list.count) result(s)",
-                    state.brewCatalogQuery.isEmpty ? "Press \"i\" to search" : "Query: \(state.brewCatalogQuery)",
-                    rows,
-                    false,
-                    "",
-                    "Press \"i\" to search Homebrew formulae & casks and install.",
-                    "\"m\" Submode | \"i\" New Search | \"Enter\" Install | \"Esc\" Back"
+                return TabRenderData(
+                    leftInfo: "\(list.count) result(s)",
+                    rightInfo: state.brewCatalogQuery.isEmpty ? "Press \"i\" to search" : "Query: \(state.brewCatalogQuery)",
+                    rows: rows,
+                    isLoading: false,
+                    loadingMsg: "",
+                    emptyMsg: "Press \"i\" to search Homebrew formulae & casks and install.",
+                    contextTitle: "Homebrew · \(modeHeader)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("i", "New catalog search"),
+                        ControlHint("Enter / →", "Install focused package"),
+                        ControlHint("Esc / ←", "Back to Installed")
+                    ]
                 )
             case .taps:
-                let list = state.filteredBrewTaps
+                let list = state.brewTaps
                 let rows = list.map { tap in
                     ListRow(
                         id: tap.id,
@@ -1571,14 +1616,19 @@ final class AppController {
                         isProtected: tap.isSelfProtected
                     )
                 }
-                return (
-                    "\(modeHeader) · \(list.count) tap(s)",
-                    "\(list.count) tap(s)",
-                    rows,
-                    state.brewLoading,
-                    "Loading taps...",
-                    "No Homebrew taps found.",
-                    "\"m\" Submode | \"i\" Add Tap | \"d\" Remove Tap"
+                return TabRenderData(
+                    leftInfo: "\(list.count) tap(s)",
+                    rightInfo: "",
+                    rows: rows,
+                    isLoading: state.brewLoading,
+                    loadingMsg: "Loading taps...",
+                    emptyMsg: "No Homebrew taps found.",
+                    contextTitle: "Homebrew · \(modeHeader)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("i", "Add tap"),
+                        ControlHint("d / Backspace", "Remove focused tap")
+                    ]
                 )
             case .maintenance:
                 let st = state.brewMaintenance
@@ -1600,19 +1650,23 @@ final class AppController {
                         isDrillable: true
                     )
                 }
-                return (
-                    modeHeader,
-                    st.brewVersion,
-                    rows,
-                    state.brewLoading,
-                    "Checking Homebrew status...",
-                    "",
-                    "\"m\" Submode | \"Enter\" Run Action"
+                return TabRenderData(
+                    leftInfo: "Homebrew Maintenance",
+                    rightInfo: st.brewVersion,
+                    rows: rows,
+                    isLoading: state.brewLoading,
+                    loadingMsg: "Checking Homebrew status...",
+                    emptyMsg: "",
+                    contextTitle: "Homebrew · \(modeHeader)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("Enter / →", "Run selected maintenance action")
+                    ]
                 )
             }
 
         case .orphaned:
-            let list = state.filteredOrphans
+            let list = state.orphans
             let totalSize = list.reduce(Int64(0)) { $0 + $1.size }
             let rows = list.map { item in
                 ListRow(
@@ -1626,21 +1680,24 @@ final class AppController {
                     isProtected: item.isProtected
                 )
             }
-            return (
-                "\(list.count) orphaned item(s) · Mode: \(sensitivity)",
-                "Reclaimable: \(formatBytes(totalSize))",
-                rows,
-                state.orphansLoading,
-                "Scanning Library folders for orphaned leftovers...",
-                "No orphaned leftover files found ✓",
-                "\"d\" Trash Selected"
+            return TabRenderData(
+                leftInfo: "\(list.count) orphaned item(s) · Mode: \(sensitivity)",
+                rightInfo: "Reclaimable: \(formatBytes(totalSize))",
+                rows: rows,
+                isLoading: state.orphansLoading,
+                loadingMsg: "Scanning Library folders for orphaned leftovers...",
+                emptyMsg: "No orphaned leftover files found ✓",
+                contextTitle: "Orphaned",
+                contextualHints: [
+                    ControlHint("d / Backspace", "Move selected item(s) to Trash")
+                ]
             )
 
         case .dev:
-            let modeHeader = "\(state.devMode.title) · Sensitivity: \(sensitivity)"
+            let modeHeader = "Sensitivity: \(sensitivity)"
             switch state.devMode {
             case .caches:
-                let list = state.filteredDevPaths
+                let list = state.devPaths
                 let totalSize = list.reduce(Int64(0)) { $0 + $1.size }
                 let rows = list.map { item in
                     let badge = item.category == .cache ? "[CACHE]" : "[\(item.badgeLabel ?? "DATA")]"
@@ -1655,17 +1712,22 @@ final class AppController {
                         isSelected: state.selectedDevIds.contains(item.id)
                     )
                 }
-                return (
-                    modeHeader,
-                    "\(list.count) paths · \(formatBytes(totalSize))",
-                    rows,
-                    state.devLoading,
-                    "Scanning developer caches & toolchains...",
-                    "No developer cache folders found.",
-                    "\"m\" Submode | \"c\" Clear Contents | \"d\" Trash Folder"
+                return TabRenderData(
+                    leftInfo: modeHeader,
+                    rightInfo: "\(list.count) paths · \(formatBytes(totalSize))",
+                    rows: rows,
+                    isLoading: state.devLoading,
+                    loadingMsg: "Scanning developer caches & toolchains...",
+                    emptyMsg: "No developer cache folders found.",
+                    contextTitle: "Dev · \(state.devMode.title)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("c", "Clear folder contents"),
+                        ControlHint("d / Backspace", "Move selected folder(s) to Trash")
+                    ]
                 )
             case .workspaces:
-                let list = state.filteredDevWorkspaces
+                let list = state.devWorkspaces
                 let totalSize = list.reduce(Int64(0)) { $0 + $1.size }
                 let rows = list.map { ws in
                     ListRow(
@@ -1678,17 +1740,21 @@ final class AppController {
                         isSelected: state.selectedDevIds.contains(ws.id)
                     )
                 }
-                return (
-                    modeHeader,
-                    "\(list.count) orphaned · \(formatBytes(totalSize))",
-                    rows,
-                    state.devLoading,
-                    "Scanning VS Code & Cursor workspaceStorage...",
-                    "No orphaned IDE workspaces found ✓",
-                    "\"m\" Submode | \"d\" Trash Selected"
+                return TabRenderData(
+                    leftInfo: modeHeader,
+                    rightInfo: "\(list.count) orphaned · \(formatBytes(totalSize))",
+                    rows: rows,
+                    isLoading: state.devLoading,
+                    loadingMsg: "Scanning VS Code & Cursor workspaceStorage...",
+                    emptyMsg: "No orphaned IDE workspaces found ✓",
+                    contextTitle: "Dev · \(state.devMode.title)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("d / Backspace", "Move selected workspace(s) to Trash")
+                    ]
                 )
             case .pip:
-                let list = state.filteredDevPip
+                let list = state.devPipPackages
                 let rows = list.map { pkg in
                     let badge = pkg.isProtected ? "[🔒 \(pkg.protectionReason ?? "SYS")]" : "[PIP]"
                     let badgeColor = pkg.isProtected ? Theme.yellow : Theme.blue
@@ -1711,19 +1777,23 @@ final class AppController {
                         isProtected: pkg.isProtected
                     )
                 }
-                return (
-                    modeHeader,
-                    "\(list.count) pip packages",
-                    rows,
-                    state.devLoading,
-                    "Querying pip3 packages...",
-                    "No pip packages found (or pip3 not installed).",
-                    "\"m\" Submode | \"d\" Uninstall Selected"
+                return TabRenderData(
+                    leftInfo: modeHeader,
+                    rightInfo: "\(list.count) pip packages",
+                    rows: rows,
+                    isLoading: state.devLoading,
+                    loadingMsg: "Querying pip3 packages...",
+                    emptyMsg: "No pip packages found (or pip3 not installed).",
+                    contextTitle: "Dev · \(state.devMode.title)",
+                    contextualHints: [
+                        ControlHint("m / Shift+M", "Switch submode"),
+                        ControlHint("d / Backspace", "Uninstall selected pip package(s)")
+                    ]
                 )
             }
 
         case .plugins:
-            let list = state.filteredPlugins
+            let list = state.plugins
             let totalSize = list.reduce(Int64(0)) { $0 + $1.size }
             let rows = list.map { item in
                 ListRow(
@@ -1737,19 +1807,22 @@ final class AppController {
                     isProtected: item.isProtected
                 )
             }
-            return (
-                "\(list.count) plugin(s)",
-                "Total: \(formatBytes(totalSize))",
-                rows,
-                state.pluginsLoading,
-                "Scanning macOS plugins (Audio, QuickLook, Fonts, PrefPanes...)...",
-                "No third-party plugins found.",
-                "\"d\" Trash Selected"
+            return TabRenderData(
+                leftInfo: "\(list.count) plugin(s)",
+                rightInfo: "Total: \(formatBytes(totalSize))",
+                rows: rows,
+                isLoading: state.pluginsLoading,
+                loadingMsg: "Scanning macOS plugins (Audio, QuickLook, Fonts, PrefPanes...)...",
+                emptyMsg: "No third-party plugins found.",
+                contextTitle: "Plugins",
+                contextualHints: [
+                    ControlHint("d / Backspace", "Move selected plugin(s) to Trash")
+                ]
             )
 
         case .pkgs:
             if let pkg = state.activePkgDetail {
-                let files = state.filteredPkgBomFiles
+                let files = state.pkgBomFiles
                 let rows = files.map { path in
                     let safe = TrashManager.shared.isSafeToDelete(path)
                     return ListRow(
@@ -1763,17 +1836,22 @@ final class AppController {
                         isProtected: !safe
                     )
                 }
-                return (
-                    "← PKG BOM: \(pkg.displayName) (\(pkg.packageId))",
-                    "\(state.pkgBomSelectedPaths.count)/\(files.count) existing files",
-                    rows,
-                    state.pkgBomLoading,
-                    "Reading BOM files for \(pkg.displayName)...",
-                    "No existing files on disk (press Esc, then 'f' to forget receipt).",
-                    "\"Esc\"/\"←\" Back | \"d\" Uninstall Files+Receipt"
+                return TabRenderData(
+                    leftInfo: "← PKG BOM: \(pkg.displayName) (\(pkg.packageId))",
+                    rightInfo: "\(state.pkgBomSelectedPaths.count)/\(files.count) existing files",
+                    rows: rows,
+                    isLoading: state.pkgBomLoading,
+                    loadingMsg: "Reading BOM files for \(pkg.displayName)...",
+                    emptyMsg: "No existing files on disk (press Esc, then 'f' to forget receipt).",
+                    contextTitle: "PKGs · BOM",
+                    contextualHints: [
+                        ControlHint("Esc / ←", "Back to PKGs list"),
+                        ControlHint("Enter / Space", "Toggle file selection"),
+                        ControlHint("d / Backspace", "Uninstall selected files + receipt")
+                    ]
                 )
             } else {
-                let list = state.filteredPkgs
+                let list = state.pkgs
                 let rows = list.map { pkg in
                     let ver = pkg.version.isEmpty ? "" : "v\(pkg.version) · "
                     let dateStr = pkg.installDate.map { formatRelativeDate($0) + " · " } ?? ""
@@ -1790,19 +1868,24 @@ final class AppController {
                         isDrillable: true
                     )
                 }
-                return (
-                    "\(list.count) installed PKG receipt(s)",
-                    "",
-                    rows,
-                    state.pkgsLoading,
-                    "Loading macOS package receipts...",
-                    "No third-party PKG receipts found.",
-                    "\"Enter\"/\"→\" BOM | \"f\" Forget | \"d\" Uninstall"
+                return TabRenderData(
+                    leftInfo: "\(list.count) installed PKG receipt(s)",
+                    rightInfo: "",
+                    rows: rows,
+                    isLoading: state.pkgsLoading,
+                    loadingMsg: "Loading macOS package receipts...",
+                    emptyMsg: "No third-party PKG receipts found.",
+                    contextTitle: "PKGs",
+                    contextualHints: [
+                        ControlHint("Enter / →", "Inspect BOM files"),
+                        ControlHint("f", "Forget PKG receipt only"),
+                        ControlHint("d / Backspace", "Uninstall files & receipt to Trash")
+                    ]
                 )
             }
 
         case .services:
-            let list = state.filteredServices
+            let list = state.services
             let rows = list.map { svc in
                 let badge: String
                 let color: ANSIColor
@@ -1827,14 +1910,18 @@ final class AppController {
                     isProtected: !svc.canRemove
                 )
             }
-            return (
-                "\(state.serviceFilter.rawValue) · \(list.count) service(s)",
-                "User & Global LaunchServices",
-                rows,
-                state.servicesLoading,
-                "Scanning LaunchAgents, LaunchDaemons & XPC services...",
-                "No third-party services match this filter.",
-                "\"f\" Filter | \"l\" Load/Unload | \"d\" Remove & Trash"
+            return TabRenderData(
+                leftInfo: "\(list.count) service(s)",
+                rightInfo: "User & Global LaunchServices",
+                rows: rows,
+                isLoading: state.servicesLoading,
+                loadingMsg: "Scanning LaunchAgents, LaunchDaemons & XPC services...",
+                emptyMsg: "No third-party services found.",
+                contextTitle: "Services",
+                contextualHints: [
+                    ControlHint("l", "Load / unload focused service"),
+                    ControlHint("d / Backspace", "Unload & move selected service(s) to Trash")
+                ]
             )
         }
     }

@@ -4,21 +4,21 @@ import MclTUI
 
 enum MclTab: Int, CaseIterable, Sendable {
     case apps = 0
-    case homebrew = 1
-    case orphaned = 2
-    case dev = 3
-    case plugins = 4
-    case pkgs = 5
+    case dev = 1
+    case homebrew = 2
+    case orphaned = 3
+    case pkgs = 4
+    case plugins = 5
     case services = 6
 
     var title: String {
         switch self {
         case .apps: return "Apps"
+        case .dev: return "Dev"
         case .homebrew: return "Homebrew"
         case .orphaned: return "Orphaned"
-        case .dev: return "Dev"
-        case .plugins: return "Plugins"
         case .pkgs: return "PKGs"
+        case .plugins: return "Plugins"
         case .services: return "Services"
         }
     }
@@ -41,12 +41,22 @@ enum BrewSubTab: Int, CaseIterable, Sendable {
         }
     }
 
-    /// Cycles the 3 primary Homebrew modes via `m` (matching Dev tab ergonomics).
+    /// Cycles the 3 primary Homebrew modes forward via `m` (matching Dev tab ergonomics).
     func nextMainMode() -> BrewSubTab {
         switch self {
         case .installed: return .taps
         case .taps: return .maintenance
         case .maintenance: return .installed
+        case .catalog: return .installed
+        }
+    }
+
+    /// Cycles the 3 primary Homebrew modes backward via `Shift+M`.
+    func prevMainMode() -> BrewSubTab {
+        switch self {
+        case .installed: return .maintenance
+        case .maintenance: return .taps
+        case .taps: return .installed
         case .catalog: return .installed
         }
     }
@@ -69,10 +79,14 @@ enum DevSubMode: Int, CaseIterable, Sendable {
         let all = Self.allCases
         return all[(rawValue + 1) % all.count]
     }
+
+    func prev() -> DevSubMode {
+        let all = Self.allCases
+        return all[(rawValue - 1 + all.count) % all.count]
+    }
 }
 
 enum InlineInputPurpose {
-    case filter
     case brewSearch
     case brewAddTap
     case settingsAddFolder
@@ -92,12 +106,12 @@ final class AppStateModel {
     var cursors: [MclTab: Int] = [:]
     var scrolls: [MclTab: Int] = [:]
 
-    // Inline filter / input
-    var filterText: [MclTab: String] = [:]
+    // Inline input
     var activeInput: InlineInputPurpose? = nil
     var inputDraft: String = ""
 
-    // Settings modal
+    // Modals
+    var showHelp: Bool = false
     var showSettings: Bool = false
     var settingsCursor: Int = 0
 
@@ -171,15 +185,9 @@ final class AppStateModel {
     var services: [LaunchServiceItem] = []
     var servicesLoaded: Bool = false
     var servicesLoading: Bool = false
-    var serviceFilter: LaunchServiceFilter = .all
     var selectedServiceIds: Set<String> = []
 
     // MARK: - Convenience Accessors
-
-    var currentFilter: String {
-        get { filterText[activeTab] ?? "" }
-        set { filterText[activeTab] = newValue }
-    }
 
     var currentCursor: Int {
         get {
@@ -210,71 +218,6 @@ final class AppStateModel {
     func setStatus(_ text: String, isError: Bool = false) {
         statusMessage = text
         statusIsError = isError
-    }
-
-    // MARK: - Filtered Collections
-
-    var filteredApps: [AppInfo] {
-        fuzzyFilterItems(apps, query: currentFilter) { "\($0.appName) \($0.bundleIdentifier)" }
-    }
-
-    var filteredAppDetailFiles: [AppRelatedFile] {
-        fuzzyFilterItems(appDetailFiles, query: currentFilter) { "\($0.category.rawValue) \($0.url.path)" }
-    }
-
-    var filteredBrewPackages: [BrewPackage] {
-        fuzzyFilterItems(brewPackages, query: currentFilter) { "\($0.name) \($0.displayName) \($0.description)" }
-    }
-
-    var filteredBrewCatalog: [BrewPackage] {
-        fuzzyFilterItems(brewCatalogResults, query: currentFilter) { $0.name }
-    }
-
-    var filteredBrewTaps: [BrewTap] {
-        fuzzyFilterItems(brewTaps, query: currentFilter) { $0.name }
-    }
-
-    var filteredOrphans: [OrphanItem] {
-        fuzzyFilterItems(orphans, query: currentFilter) { "\($0.name) \($0.url.path)" }
-    }
-
-    var filteredDevPaths: [DevPathItem] {
-        fuzzyFilterItems(devPaths, query: currentFilter) { "\($0.environmentName) \($0.path) \($0.badgeLabel ?? "")" }
-    }
-
-    var filteredDevWorkspaces: [OrphanedWorkspaceItem] {
-        fuzzyFilterItems(devWorkspaces, query: currentFilter) { "\($0.ideName) \($0.missingFolderPath)" }
-    }
-
-    var filteredDevPip: [PipPackageItem] {
-        fuzzyFilterItems(devPipPackages, query: currentFilter) { "\($0.name) \($0.version)" }
-    }
-
-    var filteredPlugins: [PluginItem] {
-        fuzzyFilterItems(plugins, query: currentFilter) { "\($0.category) \($0.name) \($0.path)" }
-    }
-
-    var filteredPkgs: [PKGInfo] {
-        fuzzyFilterItems(pkgs, query: currentFilter) { "\($0.displayName) \($0.packageId)" }
-    }
-
-    var filteredPkgBomFiles: [String] {
-        fuzzyFilterItems(pkgBomFiles, query: currentFilter) { $0 }
-    }
-
-    var filteredServices: [LaunchServiceItem] {
-        let byFilter = services.filter { item in
-            switch serviceFilter {
-            case .all: return true
-            case .loaded: return item.isLoaded
-            case .unloaded: return !item.isLoaded
-            case .running: return item.isRunning
-            case .agents: return item.type == .agent
-            case .daemons: return item.type == .daemon
-            case .services: return item.type == .service
-            }
-        }
-        return fuzzyFilterItems(byFilter, query: currentFilter) { "\($0.label) \($0.path)" }
     }
 
     static let maintenanceActions: [(id: String, title: String, subtitle: String)] = [

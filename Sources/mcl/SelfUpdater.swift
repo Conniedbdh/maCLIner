@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CryptoKit
 import MclCore
 
@@ -127,6 +128,120 @@ enum SelfUpdater {
             fputs("Update failed: \(error.localizedDescription)\n", stderr)
             return 1
         }
+    }
+
+    static func runUninstall() async -> Int32 {
+        let fm = FileManager.default
+        let selfProt = SelfProtection.shared
+        let configDir = ConfigStore.shared.configDirectoryURL.standardizedFileURL.path
+        let hasConfig = fm.fileExists(atPath: configDir)
+
+        if let brewFormula = selfProt.detectedBrewFormula {
+            print("maCLIner appears to be installed via Homebrew (\(brewFormula)).")
+            print("The following will be removed:")
+            print("  - Homebrew formula: \(brewFormula)")
+            if hasConfig {
+                print("  - Config directory: \(abbreviateHome(configDir))")
+            }
+            print("")
+            print("Continue with uninstall? [y/N] ", terminator: "")
+            fflush(stdout)
+            guard let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  answer == "y" || answer == "yes" else {
+                print("Uninstall cancelled.")
+                return 0
+            }
+
+            if hasConfig {
+                do {
+                    try fm.removeItem(atPath: configDir)
+                } catch {
+                    fputs("Warning: Could not remove \(configDir): \(error.localizedDescription)\n", stderr)
+                }
+            }
+
+            let res = ProcessRunner.runShellSync("brew uninstall \(shellQuote(brewFormula))")
+            if !res.succeeded {
+                fputs("Error: brew uninstall failed:\n\(res.combinedOutput)\n", stderr)
+                return 1
+            }
+            print("maCLIner has been uninstalled.")
+            return 0
+        }
+
+        // Standalone binary installation
+        var pathsToRemove: [String] = []
+        var seen: Set<String> = []
+        func addIfExists(_ path: String) {
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard !std.isEmpty, std != "/", seen.insert(std).inserted else { return }
+            if (try? fm.attributesOfItem(atPath: std)) != nil {
+                pathsToRemove.append(std)
+            }
+        }
+
+        addIfExists(selfProt.rawExecutablePath)
+        for candidate in ["/usr/local/bin/mcl", "/opt/homebrew/bin/mcl", "\(homePath)/.local/bin/mcl"] {
+            let candURL = URL(fileURLWithPath: candidate)
+            if (try? fm.attributesOfItem(atPath: candidate)) != nil {
+                let target = candURL.resolvingSymlinksInPath().standardizedFileURL.path
+                if target == selfProt.resolvedExecutablePath {
+                    addIfExists(candidate)
+                }
+            }
+        }
+        addIfExists(selfProt.resolvedExecutablePath)
+        if hasConfig {
+            addIfExists(configDir)
+        }
+
+        guard !pathsToRemove.isEmpty else {
+            print("Nothing to uninstall.")
+            return 0
+        }
+
+        print("The following maCLIner files will be removed:")
+        for p in pathsToRemove {
+            print("  - \(abbreviateHome(p))")
+        }
+        print("")
+        print("Continue with uninstall? [y/N] ", terminator: "")
+        fflush(stdout)
+
+        guard let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              answer == "y" || answer == "yes" else {
+            print("Uninstall cancelled.")
+            return 0
+        }
+
+        var privilegedPaths: [String] = []
+        for path in pathsToRemove {
+            let parentDir = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            if fm.isWritableFile(atPath: parentDir) {
+                do {
+                    try fm.removeItem(atPath: path)
+                } catch {
+                    privilegedPaths.append(path)
+                }
+            } else {
+                privilegedPaths.append(path)
+            }
+        }
+
+        if !privilegedPaths.isEmpty {
+            let quoted = privilegedPaths.map { shellQuote($0) }.joined(separator: " ")
+            let res = SudoRunner.shared.runPrivilegedShell(
+                "/bin/rm -rf \(quoted)",
+                reason: "Administrator privileges required to remove \(privilegedPaths.joined(separator: ", "))."
+            )
+            guard res.success else {
+                fputs("Error: Failed to remove files: \(res.output)\n", stderr)
+                return 1
+            }
+        }
+
+        print("maCLIner has been uninstalled.")
+        return 0
     }
 
     private static func isNewer(latest: String, current: String) -> Bool {

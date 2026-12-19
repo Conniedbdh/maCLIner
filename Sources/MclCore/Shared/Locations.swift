@@ -29,7 +29,13 @@ public struct Locations: Sendable {
         "Services",
         "WebKit",
         "Extensions",
-        "Frameworks"
+        "Frameworks",
+        "ByHost",
+        "DiagnosticReports",
+        "CrashReporter",
+        "NativeMessagingHosts",
+        "steamapps",
+        "common"
     ]
 
     public let cacheDir: String
@@ -44,21 +50,15 @@ public struct Locations: Sendable {
         self.cacheDir = cacheDir
         self.tempDir = tempDir
 
-        var appPaths: [String] = [
+        let appPaths: [String] = [
             "\(h)",
             "\(h)/.config",
-            "\(h)/Documents",
-            "\(h)/Desktop",
             "\(h)/Applications",
             "\(h)/Library",
-            "\(h)/Library/Application Scripts",
-            "\(h)/Library/Application Support",
             "\(h)/Library/Application Support/CrashReporter",
             "\(h)/Library/Application Support/Steam/steamapps",
             "\(h)/Library/Application Support/Steam/steamapps/common",
             "\(h)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments",
-            "\(h)/Library/Containers",
-            "\(h)/Library/Caches",
             "\(h)/Library/Caches/com.apple.helpd/Generated",
             "\(h)/Library/Caches/com.crashlytics",
             "\(h)/Library/Caches/com.google.SoftwareUpdate",
@@ -70,34 +70,15 @@ public struct Locations: Sendable {
             "\(h)/Library/Caches/Amplitude",
             "\(h)/Library/Caches/Realm",
             "\(h)/Library/Caches/Parse",
-            "\(h)/Library/Group Containers",
-            "\(h)/Library/HTTPStorages",
-            "\(h)/Library/Internet Plug-Ins",
-            "\(h)/Library/LaunchAgents",
-            "\(h)/Library/Logs",
             "\(h)/Library/Logs/DiagnosticReports",
-            "\(h)/Library/Preferences",
-            "\(h)/Library/PreferencePanes",
             "\(h)/Library/Preferences/ByHost",
-            "\(h)/Library/Saved Application State",
-            "\(h)/Library/Services",
-            "\(h)/Library/WebKit",
             "/Applications",
             "/Users/Shared",
             "/Users/Library",
             "/Users/Shared/Library/Application Support",
             "/Library",
-            "/Library/Application Support",
             "/Library/Application Support/CrashReporter",
-            "/Library/Caches",
-            "/Library/Extensions",
-            "/Library/Internet Plug-Ins",
-            "/Library/LaunchAgents",
-            "/Library/LaunchDaemons",
-            "/Library/Logs",
             "/Library/Logs/DiagnosticReports",
-            "/Library/Preferences",
-            "/Library/PrivilegedHelperTools",
             "/private/var/db/receipts",
             "/private/tmp",
             "/usr/local/bin",
@@ -109,10 +90,6 @@ public struct Locations: Sendable {
             cacheDir,
             tempDir
         ]
-
-        for folder in listAppSupportDirectories() {
-            appPaths.append("\(h)/Library/Application Support/\(folder)")
-        }
 
         self.apps = Category(name: "Apps", paths: appPaths)
 

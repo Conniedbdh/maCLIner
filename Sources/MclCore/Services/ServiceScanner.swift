@@ -6,22 +6,6 @@ public enum LaunchServiceType: String, CaseIterable, Sendable {
     case service = "XPC"
 }
 
-public enum LaunchServiceFilter: String, CaseIterable, Sendable {
-    case all = "All"
-    case loaded = "Loaded"
-    case unloaded = "Unloaded"
-    case running = "Running"
-    case agents = "Agents"
-    case daemons = "Daemons"
-    case services = "XPC"
-
-    public func next() -> LaunchServiceFilter {
-        let all = Self.allCases
-        guard let idx = all.firstIndex(of: self) else { return .all }
-        return all[(idx + 1) % all.count]
-    }
-}
-
 public struct LaunchServiceItem: Identifiable, Hashable, Sendable {
     public var id: String { "\(label)|\(path)" }
     public let label: String

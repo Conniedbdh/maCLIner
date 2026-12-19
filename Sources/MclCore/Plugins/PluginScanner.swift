@@ -31,9 +31,18 @@ public struct PluginItem: Identifiable, Hashable, Sendable {
 
 public enum PluginScanner {
     public static func scan(locations: Locations = Locations()) async -> [PluginItem] {
-        await Task.detached(priority: .userInitiated) {
+        struct RawPlugin: Sendable {
+            let name: String
+            let url: URL
+            let category: String
+            let isDirectory: Bool
+            let dateModified: Date
+        }
+
+        let candidates: [RawPlugin] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            var items: [PluginItem] = []
+            var found: [RawPlugin] = []
+            var seen = Set<String>()
 
             for (category, paths) in locations.plugins.subcategories.sorted(by: { $0.key < $1.key }) {
                 for dirPath in paths where fm.fileExists(atPath: dirPath) {
@@ -46,34 +55,41 @@ public enum PluginScanner {
 
                     for url in contents {
                         let name = url.lastPathComponent
-                        guard !name.hasPrefix("."), !name.hasPrefix("~") else { continue }
+                        guard !name.hasPrefix("."), !name.hasPrefix("~"), !name.lowercased().hasPrefix("com.apple.") else { continue }
+                        let stdPath = url.standardizedFileURL.path
+                        guard seen.insert(stdPath).inserted else { continue }
                         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
                         let isDir = values?.isDirectory ?? false
                         let modified = values?.contentModificationDate ?? Date.distantPast
                         guard shouldIncludeFile(name: name, isDirectory: isDir, category: category) else { continue }
-
-                        let size = totalSizeOnDisk(for: url)
-                        let prot = !TrashManager.shared.isSafeToDelete(url.path)
-                        items.append(PluginItem(
-                            name: name,
-                            path: url.path,
-                            category: category,
-                            isDirectory: isDir,
-                            size: size,
-                            dateModified: modified,
-                            isProtected: prot
-                        ))
+                        found.append(RawPlugin(name: name, url: url.standardizedFileURL, category: category, isDirectory: isDir, dateModified: modified))
                     }
                 }
             }
-
-            return items.sorted { lhs, rhs in
-                if lhs.category != rhs.category {
-                    return lhs.category < rhs.category
-                }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-            }
+            return found
         }.value
+
+        let items = await parallelMap(candidates, maxConcurrency: 8) { cand -> PluginItem? in
+            if Task.isCancelled { return nil }
+            let size = totalSizeOnDisk(for: cand.url)
+            let prot = !TrashManager.shared.isSafeToDelete(cand.url.path)
+            return PluginItem(
+                name: cand.name,
+                path: cand.url.path,
+                category: cand.category,
+                isDirectory: cand.isDirectory,
+                size: size,
+                dateModified: cand.dateModified,
+                isProtected: prot
+            )
+        }
+
+        return items.compactMap { $0 }.sorted { lhs, rhs in
+            if lhs.category != rhs.category {
+                return lhs.category < rhs.category
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
     }
 
     public static func shouldIncludeFile(name: String, isDirectory: Bool, category: String) -> Bool {

@@ -8,9 +8,9 @@ public struct OrphanItem: Identifiable, Hashable, Sendable {
     public let size: Int64
     public let isProtected: Bool
 
-    public init(url: URL, size: Int64, isProtected: Bool = false) {
+    public init(url: URL, size: Int64, isProtected: Bool = false, displayName: String? = nil) {
         self.url = url
-        self.name = url.lastPathComponent
+        self.name = displayName ?? url.lastPathComponent
         self.category = AppFileCategory.categorize(url)
         self.size = size
         self.isProtected = isProtected
@@ -99,6 +99,8 @@ public final class OrphanScanner: Sendable {
     private struct CachedAppId: Sendable {
         let formattedBundleId: String
         let formattedAppName: String
+        let formattedPathName: String
+        let formattedTeamId: String?
         let formattedEntitlements: [String]
     }
 
@@ -127,6 +129,8 @@ public final class OrphanScanner: Sendable {
             CachedAppId(
                 formattedBundleId: app.bundleIdentifier.pearFormat(),
                 formattedAppName: app.appName.pearFormat(),
+                formattedPathName: app.path.deletingPathExtension().lastPathComponent.pearFormat(),
+                formattedTeamId: app.teamIdentifier?.pearFormat(),
                 formattedEntitlements: app.entitlements.compactMap {
                     let f = $0.pearFormat()
                     return f.isEmpty ? nil : f
@@ -140,9 +144,9 @@ public final class OrphanScanner: Sendable {
     }
 
     public func scan() async -> [OrphanItem] {
-        await Task.detached(priority: .userInitiated) {
+        let candidates: [(url: URL, displayName: String?)] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            var results: [OrphanItem] = []
+            var found: [(url: URL, displayName: String?)] = []
 
             for loc in self.locations.reverse.paths where fm.fileExists(atPath: loc) {
                 if Task.isCancelled { break }
@@ -151,14 +155,30 @@ public final class OrphanScanner: Sendable {
                     if Task.isCancelled { break }
                     let url = URL(fileURLWithPath: loc).appendingPathComponent(entry).standardizedFileURL
                     if self.shouldSkipCandidate(name: entry, url: url) { continue }
-                    let size = totalSizeOnDisk(for: url)
-                    let prot = !TrashManager.shared.isSafeToDelete(url.path)
-                    results.append(OrphanItem(url: url, size: size, isProtected: prot))
+                    let displayName = self.resolvedDisplayName(entry: entry, url: url)
+                    found.append((url: url, displayName: displayName))
                 }
             }
-
-            return results.sorted { $0.size > $1.size }
+            return found
         }.value
+
+        let sized = await parallelMap(candidates, maxConcurrency: 8) { candidate -> OrphanItem? in
+            if Task.isCancelled { return nil }
+            let size = totalSizeOnDisk(for: candidate.url)
+            let prot = !TrashManager.shared.isSafeToDelete(candidate.url.path)
+            return OrphanItem(url: candidate.url, size: size, isProtected: prot, displayName: candidate.displayName)
+        }
+
+        return sized.compactMap { $0 }.sorted { $0.size > $1.size }
+    }
+
+    private func resolvedDisplayName(entry: String, url: URL) -> String? {
+        guard url.deletingLastPathComponent().lastPathComponent == "Containers",
+              isUUIDFormatted(entry.pearFormat()) else {
+            return nil
+        }
+        let resolved = url.containerNameByUUID()
+        return resolved != entry ? "\(resolved) [UUID]" : nil
     }
 
     public func shouldSkipCandidate(name: String, url: URL) -> Bool {
@@ -167,23 +187,41 @@ public final class OrphanScanner: Sendable {
             return true
         }
         if SelfProtection.shared.isProtectedPath(url.path) { return true }
-        if isSystemOrNativeMacOS(name: name) { return true }
         if isSwiftDataDefaultStore(name: name, url: url) { return true }
 
-        let normName = name.pearFormat()
-        if isUUIDFormatted(normName)
-            || SearchConditions.skipReverse.contains(where: { normName.contains($0) })
-            || isRelatedToInstalledApp(name: name, url: url)
-            || isExcludedByConditions(normalizedPath: normPath)
-            || isRelatedToInstalledCLIOrBrew(name: name) {
+        // Resolve UUID-named macOS Containers via `.com.apple.containermanagerd.metadata.plist`
+        let effectiveName: String
+        let rawNormName = name.pearFormat()
+        if isUUIDFormatted(rawNormName) {
+            if url.deletingLastPathComponent().lastPathComponent == "Containers" {
+                let resolvedId = url.containerNameByUUID()
+                if resolvedId == name || resolvedId.isEmpty {
+                    return true
+                }
+                effectiveName = resolvedId
+            } else {
+                return true
+            }
+        } else {
+            effectiveName = name
+        }
+
+        if SelfProtection.shared.isProtectedIdentifier(effectiveName) { return true }
+        if isSystemOrNativeMacOS(name: effectiveName) { return true }
+
+        let normName = effectiveName.pearFormat()
+        if SearchConditions.skipReverse.contains(where: { normName.contains($0) })
+            || isRelatedToInstalledApp(name: effectiveName, url: url)
+            || isExcludedByConditions(normalizedPath: normPath, normalizedName: normName)
+            || isRelatedToInstalledCLIOrBrew(name: effectiveName) {
             return true
         }
 
-        if sensitivity == .strict && isCommonDevRuntime(name: name) {
+        if sensitivity == .strict && isCommonDevRuntime(name: effectiveName) {
             return true
         }
 
-        if sensitivity != .deep && hasGoogleInstalled && isGoogleSharedSDK(name: name) {
+        if sensitivity != .deep && hasGoogleInstalled && isGoogleSharedSDK(name: effectiveName) {
             return true
         }
 
@@ -257,43 +295,51 @@ public final class OrphanScanner: Sendable {
     }
 
     private func isRelatedToInstalledApp(name: String, url: URL) -> Bool {
-        let normPath = url.path.pearFormat()
         let stem = itemStem(for: name)
         let fStem = stem.pearFormat()
-        let tokens = Set(itemTokens(for: stem))
+        let normName = name.pearFormat()
+        var tokens = Set(itemTokens(for: stem))
+        tokens.formUnion(AppPathsFetcher.extractBoundaryTokens(from: name))
+
+        func matchesCandidateName(_ appIdent: String) -> Bool {
+            guard !appIdent.isEmpty else { return false }
+            if appIdent.count >= 5 {
+                return fStem.contains(appIdent) || normName.contains(appIdent)
+            }
+            if appIdent.count >= 3 {
+                return fStem == appIdent || tokens.contains(appIdent)
+            }
+            return false
+        }
 
         for app in cachedApps {
-            if app.formattedBundleId.count >= 5 && normPath.contains(app.formattedBundleId) {
+            if app.formattedBundleId.count >= 5
+                && (fStem.contains(app.formattedBundleId) || normName.contains(app.formattedBundleId)) {
                 return true
             }
-            if !app.formattedAppName.isEmpty {
-                if app.formattedAppName.count >= 5 && normPath.contains(app.formattedAppName) {
-                    return true
-                }
-                if sensitivity != .deep && app.formattedAppName.count >= 3
-                    && (fStem == app.formattedAppName || tokens.contains(app.formattedAppName)) {
-                    return true
-                }
-            }
-            for ent in app.formattedEntitlements where ent.count >= 5 && normPath.contains(ent) {
+            if matchesCandidateName(app.formattedAppName) {
                 return true
             }
-            if url.path.contains("/Containers/") {
-                let containerName = url.containerNameByUUID().pearFormat()
-                if app.formattedBundleId.count >= 5 && containerName.contains(app.formattedBundleId) {
-                    return true
-                }
+            if app.formattedPathName != app.formattedAppName && matchesCandidateName(app.formattedPathName) {
+                return true
+            }
+            if let teamId = app.formattedTeamId, teamId.count >= 5,
+               (fStem.contains(teamId) || normName.contains(teamId)) {
+                return true
+            }
+            for ent in app.formattedEntitlements where matchesCandidateName(ent) {
+                return true
             }
         }
         return false
     }
 
-    private func isExcludedByConditions(normalizedPath: String) -> Bool {
+    private func isExcludedByConditions(normalizedPath: String, normalizedName: String) -> Bool {
         for cond in conditions {
             guard cachedApps.contains(where: { $0.formattedBundleId == cond.bundleId || $0.formattedBundleId.contains(cond.bundleId) }) else {
                 continue
             }
-            if cond.include.contains(where: { normalizedPath.contains($0) }) { return true }
+            if cond.include.contains(where: { normalizedName.contains($0) }) { return true }
             if cond.includeForce.contains(where: { normalizedPath.contains($0.path.pearFormat()) }) { return true }
         }
         return false

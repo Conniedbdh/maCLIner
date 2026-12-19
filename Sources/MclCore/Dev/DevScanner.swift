@@ -143,8 +143,7 @@ public enum DevScanner {
             TemplateItem("~/.m2/repository/", category: .cache)
         ]),
         TemplateEnv(name: "Nix", items: [
-            TemplateItem("~/.cache/nix/", category: .cache),
-            TemplateItem("/nix/store/", category: .userData, badge: "System Store")
+            TemplateItem("~/.cache/nix/", category: .cache)
         ]),
         TemplateEnv(name: "Npm", items: [
             TemplateItem("~/.npm/", category: .cache),
@@ -224,10 +223,17 @@ public enum DevScanner {
         let effective = sensitivity ?? ConfigStore.shared.current.searchSensitivity
         let includeUserData = effective != .strict
 
-        return await Task.detached(priority: .userInitiated) {
+        struct ResolvedCandidate: Sendable {
+            let envName: String
+            let path: String
+            let category: DevPathCategory
+            let badge: String?
+        }
+
+        let candidates: [ResolvedCandidate] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             var seen = Set<String>()
-            var items: [DevPathItem] = []
+            var resolved: [ResolvedCandidate] = []
 
             for env in templates.sorted(by: { $0.name < $1.name }) {
                 for tpl in env.items {
@@ -235,26 +241,43 @@ public enum DevScanner {
                     for resolvedPath in resolveWildcard(tpl.path, fm: fm) {
                         let norm = resolvedPath.hasSuffix("/") ? String(resolvedPath.dropLast()) : resolvedPath
                         guard seen.insert(norm).inserted else { continue }
-                        let url = URL(fileURLWithPath: norm)
-                        let size = totalSizeOnDisk(for: url)
-                        let children = (try? fm.contentsOfDirectory(atPath: norm)) ?? []
-                        items.append(DevPathItem(
-                            environmentName: env.name,
+                        resolved.append(ResolvedCandidate(
+                            envName: env.name,
                             path: norm,
                             category: tpl.category,
-                            badgeLabel: tpl.badge,
-                            size: size,
-                            isEmpty: children.isEmpty
+                            badge: tpl.badge
                         ))
                     }
                 }
             }
-
-            return items.sorted { lhs, rhs in
-                if lhs.category != rhs.category { return lhs.category == .cache }
-                return lhs.size > rhs.size
-            }
+            return resolved
         }.value
+
+        let items = await parallelMap(candidates, maxConcurrency: 8) { cand -> DevPathItem? in
+            if Task.isCancelled { return nil }
+            let fm = FileManager.default
+            let url = URL(fileURLWithPath: cand.path)
+            let size = totalSizeOnDisk(for: url)
+            let isEmpty: Bool
+            if let children = try? fm.contentsOfDirectory(atPath: cand.path) {
+                isEmpty = children.filter { $0 != ".DS_Store" }.isEmpty
+            } else {
+                isEmpty = false
+            }
+            return DevPathItem(
+                environmentName: cand.envName,
+                path: cand.path,
+                category: cand.category,
+                badgeLabel: cand.badge,
+                size: size,
+                isEmpty: isEmpty
+            )
+        }
+
+        return items.compactMap { $0 }.sorted { lhs, rhs in
+            if lhs.category != rhs.category { return lhs.category == .cache }
+            return lhs.size > rhs.size
+        }
     }
 
     private static func resolveWildcard(_ rawPath: String, fm: FileManager) -> [String] {
@@ -286,16 +309,40 @@ public enum DevScanner {
         }
     }
 
+    /// Parses a local `file://` URI from VS Code/Cursor `workspace.json` safely (handles `file://localhost/...` and percent encoding).
+    public static func parseWorkspaceFileURI(_ uriString: String) -> String? {
+        guard let url = URL(string: uriString), url.isFileURL else { return nil }
+        let path = url.path
+        return path.isEmpty ? nil : path
+    }
+
+    /// Returns true if `path` resides on an external `/Volumes/<Name>` volume that is currently not mounted.
+    public static func isOnUnmountedExternalVolume(_ path: String) -> Bool {
+        guard path.hasPrefix("/Volumes/") else { return false }
+        let remainder = path.dropFirst("/Volumes/".count)
+        guard let volumeName = remainder.split(separator: "/", maxSplits: 1).first, !volumeName.isEmpty else {
+            return false
+        }
+        return !FileManager.default.fileExists(atPath: "/Volumes/\(volumeName)")
+    }
+
     /// Scans VS Code & Cursor workspaceStorage for orphaned entries whose target project directory no longer exists.
     public static func scanOrphanedWorkspaces() async -> [OrphanedWorkspaceItem] {
-        await Task.detached(priority: .userInitiated) {
+        struct RawWorkspace: Sendable {
+            let ide: String
+            let dir: String
+            let wsPath: String
+            let missingPath: String
+        }
+
+        let candidates: [RawWorkspace] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             let targets: [(String, String)] = [
                 ("VS Code", "\(homePath)/Library/Application Support/Code/User/workspaceStorage"),
                 ("Cursor", "\(homePath)/Library/Application Support/Cursor/User/workspaceStorage")
             ]
 
-            var results: [OrphanedWorkspaceItem] = []
+            var found: [RawWorkspace] = []
             for (ide, storageRoot) in targets {
                 guard let dirs = try? fm.contentsOfDirectory(atPath: storageRoot) else { continue }
                 for dir in dirs where !dir.hasPrefix(".") {
@@ -303,25 +350,31 @@ public enum DevScanner {
                     let jsonPath = "\(wsPath)/workspace.json"
                     guard let data = try? Data(contentsOf: URL(fileURLWithPath: jsonPath)),
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let folder = obj["folder"] as? String,
-                          folder.hasPrefix("file://") else { continue }
+                          let rawURI = (obj["folder"] as? String) ?? (obj["workspace"] as? String),
+                          let clean = parseWorkspaceFileURI(rawURI) else { continue }
 
-                    var clean = folder.replacingOccurrences(of: "file://", with: "")
-                    clean = clean.removingPercentEncoding ?? clean
+                    if isOnUnmountedExternalVolume(clean) { continue }
+
                     if !fm.fileExists(atPath: clean) {
-                        let size = totalSizeOnDisk(for: URL(fileURLWithPath: wsPath))
-                        results.append(OrphanedWorkspaceItem(
-                            ideName: ide,
-                            name: dir,
-                            path: wsPath,
-                            missingFolderPath: clean,
-                            size: size
-                        ))
+                        found.append(RawWorkspace(ide: ide, dir: dir, wsPath: wsPath, missingPath: clean))
                     }
                 }
             }
-            return results.sorted { $0.size > $1.size }
+            return found
         }.value
+
+        let results = await parallelMap(candidates, maxConcurrency: 8) { cand -> OrphanedWorkspaceItem? in
+            if Task.isCancelled { return nil }
+            let size = totalSizeOnDisk(for: URL(fileURLWithPath: cand.wsPath))
+            return OrphanedWorkspaceItem(
+                ideName: cand.ide,
+                name: cand.dir,
+                path: cand.wsPath,
+                missingFolderPath: cand.missingPath,
+                size: size
+            )
+        }
+        return results.compactMap { $0 }.sorted { $0.size > $1.size }
     }
 
     /// Returns a human-readable protection reason if a pip package is bundled inside

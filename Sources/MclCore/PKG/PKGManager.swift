@@ -39,38 +39,59 @@ public enum PKGManager {
         }.value
     }
 
+    /// Normalizes PKG `InstallPrefixPath` so relative prefixes like `"Applications"` or `"."`
+    /// resolve under `/` instead of the current working directory.
+    public static func normalizeInstallPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "." || trimmed == "/" {
+            return "/"
+        }
+        var path = trimmed
+        if path.hasPrefix("./") {
+            path = String(path.dropFirst(2))
+        }
+        if path.isEmpty || path == "." {
+            return "/"
+        }
+        if !path.hasPrefix("/") {
+            path = "/" + path
+        }
+        if !path.hasSuffix("/") {
+            path += "/"
+        }
+        return path
+    }
+
     public static func loadBOMFiles(for package: PKGInfo) async -> [String] {
         await Task.detached(priority: .userInitiated) {
-            // Try lsbom directly on the .bom receipt (fast and reliable on macOS 27)
+            let prefix = normalizeInstallPrefix(package.installLocation)
+
+            func parseListing(_ output: String) -> [String] {
+                output
+                    .components(separatedBy: .newlines)
+                    .compactMap { raw -> String? in
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("._") else { return nil }
+                        let cleaned = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+                        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
+                        let abs = cleaned.hasPrefix("/") ? cleaned : (prefix + cleaned)
+                        return URL(fileURLWithPath: abs).standardizedFileURL.path
+                    }
+            }
+
+            // Try lsbom directly on the .bom receipt (fast and returns files only via `-f`)
             if let bomPath = package.receiptStoragePaths.first(where: { $0.hasSuffix(".bom") }),
                FileManager.default.fileExists(atPath: bomPath) {
                 let res = ProcessRunner.runSync(executable: "/usr/bin/lsbom", arguments: ["-f", "-s", bomPath])
                 if res.succeeded {
-                    let prefix = package.installLocation.hasSuffix("/") ? package.installLocation : package.installLocation + "/"
-                    return res.stdout
-                        .components(separatedBy: .newlines)
-                        .compactMap { raw -> String? in
-                            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty, trimmed != ".", !trimmed.contains("._") else { return nil }
-                            let cleaned = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
-                            let abs = cleaned.hasPrefix("/") ? cleaned : (prefix + cleaned)
-                            return URL(fileURLWithPath: abs).standardizedFileURL.path
-                        }
+                    return parseListing(res.stdout)
                 }
             }
 
-            // Fallback: pkgutil --files
-            let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--files", package.packageId])
+            // Fallback: pkgutil --only-files --files (never return shared directories!)
+            let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--only-files", "--files", package.packageId])
             guard res.succeeded else { return [] }
-            let prefix = package.installLocation.hasSuffix("/") ? package.installLocation : package.installLocation + "/"
-            return res.stdout
-                .components(separatedBy: .newlines)
-                .compactMap { raw -> String? in
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, !trimmed.contains("._") else { return nil }
-                    let abs = trimmed.hasPrefix("/") ? trimmed : (prefix + trimmed)
-                    return URL(fileURLWithPath: abs).standardizedFileURL.path
-                }
+            return parseListing(res.stdout)
         }.value
     }
 
@@ -160,8 +181,8 @@ public enum PKGManager {
                 var bomSize: Int64 = 0
                 var bomFiles: Int = 0
                 if let bom = receipt._BOM?() {
-                    if let sz = bom.totalSize?() { bomSize = Int64(sz) }
-                    if let fc = bom.fileCount?() { bomFiles = Int(fc) }
+                    if let sz = bom.totalSize?() { bomSize = Int64(clamping: sz) }
+                    if let fc = bom.fileCount?() { bomFiles = Int(clamping: fc) }
                 }
 
                 let isProt = SelfProtection.shared.isProtectedIdentifier(pkgId)

@@ -198,6 +198,42 @@ public func terminateRunningApp(bundlePath: String) {
     }
 }
 
+/// Runs an async transform over `items` with bounded concurrency while preserving order.
+public func parallelMap<T: Sendable, R: Sendable>(
+    _ items: [T],
+    maxConcurrency: Int = 8,
+    transform: @escaping @Sendable (T) async -> R
+) async -> [R] {
+    guard !items.isEmpty else { return [] }
+    let limit = max(1, min(maxConcurrency, items.count))
+    return await withTaskGroup(of: (Int, R).self) { group in
+        var results = [R?](repeating: nil, count: items.count)
+        var nextIndex = 0
+
+        for _ in 0..<limit {
+            let idx = nextIndex
+            let item = items[idx]
+            nextIndex += 1
+            group.addTask {
+                (idx, await transform(item))
+            }
+        }
+
+        while let (idx, value) = await group.next() {
+            results[idx] = value
+            if nextIndex < items.count && !Task.isCancelled {
+                let idxToRun = nextIndex
+                let item = items[idxToRun]
+                nextIndex += 1
+                group.addTask {
+                    (idxToRun, await transform(item))
+                }
+            }
+        }
+        return results.compactMap { $0 }
+    }
+}
+
 /// Checks if any process from the given `.app` bundle path is currently running.
 public func isAppRunning(bundlePath: String) -> Bool {
     let normalized = URL(fileURLWithPath: bundlePath).standardizedFileURL.path

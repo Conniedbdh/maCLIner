@@ -67,7 +67,7 @@ chmod 755 "$TARGET_PATH"
 
 echo ""
 echo "Installed maCLIner to $TARGET_PATH"
-"$TARGET_PATH" -v
+"$TARGET_PATH" version
 
 case ":$PATH:" in
     *":$TARGET_DIR:"*) ;;
