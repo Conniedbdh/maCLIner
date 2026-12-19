@@ -365,6 +365,7 @@ final class AppController {
                     let pkg = list[state.currentCursor]
                     await runBusy("Upgrading \(pkg.name)...") {
                         let res = await HomebrewService.upgrade(package: pkg)
+                        self.redrawIfNeeded()
                         self.state.setStatus(res.message, isError: !res.success)
                         await self.loadHomebrew(force: true)
                     }
@@ -404,7 +405,7 @@ final class AppController {
                     let targets = selectedOrFocusedDevPaths()
                     guard !targets.isEmpty else { return }
                     let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-                    requestConfirm(
+                    await requestConfirm(
                         message: "Move contents of \(targets.count) folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]"
                     ) { [weak self] in
                         guard let self else { return }
@@ -414,6 +415,7 @@ final class AppController {
                                 let res = TrashManager.shared.trashDirectoryContents(at: item.path, bundleName: "Dev-\(item.environmentName)")
                                 if res.success { cleared += 1 }
                             }
+                            self.redrawIfNeeded()
                             self.state.selectedDevIds.removeAll()
                             self.state.setStatus("Cleared contents of \(cleared) folder(s) to Trash")
                             await self.loadDev(force: true)
@@ -433,7 +435,7 @@ final class AppController {
                     state.setStatus("Blocked: [🔒 self] protected package", isError: true)
                     return
                 }
-                requestConfirm(message: "Forget PKG receipt '\(pkg.displayName)' (move to Trash)? [y/n]") { [weak self] in
+                await requestConfirm(message: "Forget PKG receipt '\(pkg.displayName)' (move to Trash)? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Forgetting \(pkg.displayName)...") {
                         let res = await PKGManager.forgetPackage(pkg)
@@ -460,6 +462,7 @@ final class AppController {
                     let res = svc.isLoaded
                         ? await ServiceScanner.unloadService(svc)
                         : await ServiceScanner.loadService(svc)
+                    self.redrawIfNeeded()
                     self.state.setStatus(res.success ? "\(action) succeeded for \(svc.label)" : res.message, isError: !res.success)
                     await self.loadServices(force: true)
                 }
@@ -688,7 +691,12 @@ final class AppController {
             case .pip:
                 let list = state.filteredDevPip
                 guard list.indices.contains(cur) else { return }
-                toggleSet(&state.selectedDevIds, id: list[cur].id)
+                let pkg = list[cur]
+                if pkg.isProtected {
+                    state.setStatus("Protected \(pkg.protectionReason ?? "system") pip package (read-only)", isError: true)
+                    return
+                }
+                toggleSet(&state.selectedDevIds, id: pkg.id)
             }
         case .plugins:
             let list = state.filteredPlugins
@@ -747,7 +755,7 @@ final class AppController {
                 let ids = Set(state.filteredDevWorkspaces.map(\.id))
                 state.selectedDevIds = state.selectedDevIds == ids ? [] : ids
             case .pip:
-                let ids = Set(state.filteredDevPip.map(\.id))
+                let ids = Set(state.filteredDevPip.filter { !$0.isProtected }.map(\.id))
                 state.selectedDevIds = state.selectedDevIds == ids ? [] : ids
             }
         case .plugins:
@@ -784,6 +792,7 @@ final class AppController {
             Task {
                 let fetcher = AppPathsFetcher(appInfo: app, allApps: self.state.apps)
                 let files = await fetcher.findRelatedFiles()
+                guard self.state.activeAppDetail?.id == app.id else { return }
                 self.state.appDetailFiles = files
                 self.state.appDetailSelectedIds = Set(files.filter { !$0.isProtected }.map(\.id))
                 self.state.appDetailLoading = false
@@ -803,10 +812,11 @@ final class AppController {
                     state.setStatus("\(pkg.name) is already installed")
                     return
                 }
-                requestConfirm(message: "Install Homebrew \(pkg.isCask ? "cask" : "formula") '\(pkg.name)'? [y/n]", isDanger: false) { [weak self] in
+                await requestConfirm(message: "Install Homebrew \(pkg.isCask ? "cask" : "formula") '\(pkg.name)'? [y/n]", isDanger: false) { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Installing \(pkg.name)...") {
                         let res = await HomebrewService.install(package: pkg)
+                        self.redrawIfNeeded()
                         self.state.setStatus(res.message, isError: !res.success)
                         if res.success { await self.loadHomebrew(force: true) }
                     }
@@ -831,7 +841,7 @@ final class AppController {
                         await self.loadHomebrew(force: true)
                     }
                 } else if action.id == "cleanup" {
-                    requestConfirm(message: "Run 'brew cleanup --prune=all' to remove cached downloads (\(formatBytes(state.brewMaintenance.cacheSize)))? [y/n]") { [weak self] in
+                    await requestConfirm(message: "Run 'brew cleanup --prune=all' to remove cached downloads (\(formatBytes(state.brewMaintenance.cacheSize)))? [y/n]") { [weak self] in
                         guard let self else { return }
                         await self.runBusy("Running \(action.title)...") {
                             let res = await HomebrewService.runMaintenanceAction("cleanup")
@@ -840,7 +850,7 @@ final class AppController {
                         }
                     }
                 } else if action.id == "autoremove" {
-                    requestConfirm(message: "Run 'brew autoremove' to uninstall unused dependencies? [y/n]") { [weak self] in
+                    await requestConfirm(message: "Run 'brew autoremove' to uninstall unused dependencies? [y/n]") { [weak self] in
                         guard let self else { return }
                         await self.runBusy("Running \(action.title)...") {
                             let res = await HomebrewService.runMaintenanceAction("autoremove")
@@ -873,6 +883,7 @@ final class AppController {
             state.pkgBomLoading = true
             Task {
                 let files = await PKGManager.loadBOMFiles(for: pkg)
+                guard self.state.activePkgDetail?.id == pkg.id else { return }
                 let existing = files.filter { FileManager.default.fileExists(atPath: $0) }
                 self.state.pkgBomFiles = existing
                 self.state.pkgBomSelectedPaths = Set(existing.filter { TrashManager.shared.isSafeToDelete($0) })
@@ -891,11 +902,12 @@ final class AppController {
                 let selectedFiles = state.appDetailFiles.filter { state.appDetailSelectedIds.contains($0.id) && !$0.isProtected }
                 guard !selectedFiles.isEmpty else { state.setStatus("No files selected", isError: true); return }
                 let totalSize = selectedFiles.reduce(Int64(0)) { $0 + $1.size }
-                requestConfirm(message: "Move \(selectedFiles.count) file(s) (\(formatBytes(totalSize))) to Trash? [y/n]") { [weak self] in
+                await requestConfirm(message: "Move \(selectedFiles.count) file(s) (\(formatBytes(totalSize))) to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Moving \(app.appName) files to Trash...") {
                         terminateRunningApp(bundlePath: app.path.path)
                         let res = TrashManager.shared.moveToTrash(urls: selectedFiles.map(\.url), bundleName: app.appName)
+                        self.redrawIfNeeded()
                         if res.success {
                             if ConfigStore.shared.current.brewCleanupOnAppUninstall, let cask = app.cask {
                                 await HomebrewService.cleanupCaskMetadata(caskName: cask)
@@ -920,7 +932,7 @@ final class AppController {
                     let safeFiles = allFiles.filter { !$0.isProtected }
                     let totalBytes = safeFiles.reduce(Int64(0)) { $0 + $1.size }
                     let appNames = targets.map(\.appName).joined(separator: ", ")
-                    self.requestConfirm(message: "Move \(safeFiles.count) file(s) (\(formatBytes(totalBytes))) for \(appNames) to Trash? [y/n]") { [weak controller = self] in
+                    await self.requestConfirm(message: "Move \(safeFiles.count) file(s) (\(formatBytes(totalBytes))) for \(appNames) to Trash? [y/n]") { [weak controller = self] in
                         guard let self = controller else { return }
                         await self.runBusy("Removing \(targets.count) app(s)...") {
                             for app in targets { terminateRunningApp(bundlePath: app.path.path) }
@@ -928,6 +940,7 @@ final class AppController {
                                 urls: safeFiles.map(\.url),
                                 bundleName: targets.count == 1 ? targets[0].appName : "Apps(\(targets.count))"
                             )
+                            self.redrawIfNeeded()
                             if res.success {
                                 if ConfigStore.shared.current.brewCleanupOnAppUninstall {
                                     for app in targets {
@@ -954,10 +967,11 @@ final class AppController {
                     return
                 }
                 let safe = targets.filter { !$0.isSelfProtected }
-                requestConfirm(message: "Uninstall \(safe.count) Homebrew package(s)? [y/n]") { [weak self] in
+                await requestConfirm(message: "Uninstall \(safe.count) Homebrew package(s)? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Uninstalling \(safe.count) Homebrew package(s)...") {
                         let res = await HomebrewService.uninstall(packages: safe)
+                        self.redrawIfNeeded()
                         self.state.selectedBrewIds.removeAll()
                         self.state.setStatus(res.message, isError: !res.success)
                         await self.loadHomebrew(force: true)
@@ -968,7 +982,7 @@ final class AppController {
                 guard list.indices.contains(state.currentCursor) else { return }
                 let tap = list[state.currentCursor]
                 guard !tap.isSelfProtected else { state.setStatus("Protected tap [🔒 self]", isError: true); return }
-                requestConfirm(message: "Remove Homebrew tap '\(tap.name)'? [y/n]") { [weak self] in
+                await requestConfirm(message: "Remove Homebrew tap '\(tap.name)'? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Removing tap \(tap.name)...") {
                         let res = await HomebrewService.removeTap(tap)
@@ -982,7 +996,7 @@ final class AppController {
             let targets = selectedOrFocusedOrphans()
             guard !targets.isEmpty else { return }
             let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-            requestConfirm(message: "Move \(targets.count) orphaned item(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
+            await requestConfirm(message: "Move \(targets.count) orphaned item(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Moving orphaned files to Trash...") {
                     let res = TrashManager.shared.moveToTrash(urls: targets.map(\.url), bundleName: "Orphaned")
@@ -1004,10 +1018,11 @@ final class AppController {
                 let targets = selectedOrFocusedDevPaths()
                 guard !targets.isEmpty else { return }
                 let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-                requestConfirm(message: "Move \(targets.count) Dev folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
+                await requestConfirm(message: "Move \(targets.count) Dev folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Moving Dev folders to Trash...") {
                         let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "DevCaches")
+                        self.redrawIfNeeded()
                         self.state.selectedDevIds.removeAll()
                         self.state.setStatus(res.success ? "Moved \(res.trashedCount) Dev item(s) to Trash ✓" : (res.error ?? "Failed"), isError: !res.success)
                         await self.loadDev(force: true)
@@ -1017,7 +1032,7 @@ final class AppController {
                 let targets = selectedOrFocusedWorkspaces()
                 guard !targets.isEmpty else { return }
                 let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-                requestConfirm(message: "Move \(targets.count) orphaned workspace(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
+                await requestConfirm(message: "Move \(targets.count) orphaned workspace(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Cleaning orphaned workspaces...") {
                         let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Workspaces")
@@ -1028,8 +1043,15 @@ final class AppController {
                 }
             case .pip:
                 let targets = selectedOrFocusedPip()
-                guard !targets.isEmpty else { return }
-                requestConfirm(message: "Uninstall \(targets.count) pip package(s)? [y/n]") { [weak self] in
+                guard !targets.isEmpty else {
+                    let list = state.filteredDevPip
+                    if list.indices.contains(state.currentCursor), list[state.currentCursor].isProtected {
+                        let reason = list[state.currentCursor].protectionReason ?? "system"
+                        state.setStatus("Blocked: bundled with \(reason) (read-only)", isError: true)
+                    }
+                    return
+                }
+                await requestConfirm(message: "Uninstall \(targets.count) pip package(s)? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Uninstalling \(targets.count) pip package(s)...") {
                         let res = await DevScanner.uninstallPipPackages(targets.map(\.name))
@@ -1044,7 +1066,7 @@ final class AppController {
             let targets = selectedOrFocusedPlugins()
             guard !targets.isEmpty else { return }
             let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-            requestConfirm(message: "Move \(targets.count) plugin(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
+            await requestConfirm(message: "Move \(targets.count) plugin(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Moving plugins to Trash...") {
                     let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Plugins")
@@ -1063,7 +1085,7 @@ final class AppController {
         case .pkgs:
             if let pkg = state.activePkgDetail {
                 let files = Array(state.pkgBomSelectedPaths)
-                requestConfirm(message: "Move \(files.count) file(s) + PKG receipt '\(pkg.displayName)' to Trash? [y/n]") { [weak self] in
+                await requestConfirm(message: "Move \(files.count) file(s) + PKG receipt '\(pkg.displayName)' to Trash? [y/n]") { [weak self] in
                     guard let self else { return }
                     await self.runBusy("Uninstalling PKG \(pkg.displayName)...") {
                         let res = await PKGManager.uninstallPackage(pkg, selectedFiles: files)
@@ -1093,7 +1115,7 @@ final class AppController {
                     let promptMsg = totalFiles > 0
                         ? "Move \(totalFiles) file(s) + PKG receipt(s) (\(names)) to Trash? [y/n]"
                         : "No files found on disk. Forget PKG receipt(s) (\(names)) to Trash? [y/n]"
-                    self.requestConfirm(message: promptMsg) { [weak controller = self] in
+                    await self.requestConfirm(message: promptMsg) { [weak controller = self] in
                         guard let self = controller else { return }
                         await self.runBusy("Uninstalling \(targets.count) PKG(s)...") {
                             var okCount = 0
@@ -1124,7 +1146,7 @@ final class AppController {
         case .services:
             let targets = selectedOrFocusedServices()
             guard !targets.isEmpty else { return }
-            requestConfirm(message: "Unload and move \(targets.count) service(s) to Trash? [y/n]") { [weak self] in
+            await requestConfirm(message: "Unload and move \(targets.count) service(s) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Removing \(targets.count) service(s)...") {
                     var ok = 0
@@ -1133,6 +1155,7 @@ final class AppController {
                         let res = await ServiceScanner.removeService(svc)
                         if res.success { ok += 1 } else { lastErr = res.message }
                     }
+                    self.redrawIfNeeded()
                     self.state.selectedServiceIds.removeAll()
                     if let err = lastErr, ok == 0 {
                         self.state.setStatus(err, isError: true)
@@ -1145,14 +1168,21 @@ final class AppController {
         }
     }
 
-    private func requestConfirm(message: String, isDanger: Bool = true, action: @escaping @MainActor () async -> Void) {
+    private func requestConfirm(message: String, isDanger: Bool = true, action: @escaping @MainActor () async -> Void) async {
         if isDanger || ConfigStore.shared.current.confirmBeforeDelete {
             state.pendingConfirm = PendingConfirmation(
                 prompt: ConfirmPrompt(message: message, isDanger: isDanger),
                 onConfirm: action
             )
         } else {
-            Task { await action() }
+            await action()
+        }
+    }
+
+    private func redrawIfNeeded() {
+        if terminal.consumeFullRedraw() {
+            renderer.invalidate()
+            render(forceFull: true)
         }
     }
 
@@ -1217,9 +1247,11 @@ final class AppController {
 
     private func selectedOrFocusedPip() -> [PipPackageItem] {
         let list = state.filteredDevPip
-        let selected = list.filter { state.selectedDevIds.contains($0.id) }
+        let selected = list.filter { state.selectedDevIds.contains($0.id) && !$0.isProtected }
         if !selected.isEmpty { return selected }
-        if list.indices.contains(state.currentCursor) { return [list[state.currentCursor]] }
+        if list.indices.contains(state.currentCursor), !list[state.currentCursor].isProtected {
+            return [list[state.currentCursor]]
+        }
         return []
     }
 
@@ -1658,14 +1690,25 @@ final class AppController {
             case .pip:
                 let list = state.filteredDevPip
                 let rows = list.map { pkg in
-                    ListRow(
+                    let badge = pkg.isProtected ? "[🔒 \(pkg.protectionReason ?? "SYS")]" : "[PIP]"
+                    let badgeColor = pkg.isProtected ? Theme.yellow : Theme.blue
+                    let subtitle: String
+                    if pkg.isProtected {
+                        subtitle = "Bundled with \(pkg.protectionReason ?? "system") (read-only)"
+                    } else if !pkg.location.isEmpty {
+                        subtitle = abbreviateHome(pkg.location)
+                    } else {
+                        subtitle = "Python pip package"
+                    }
+                    return ListRow(
                         id: pkg.id,
                         title: pkg.name,
-                        subtitle: "Python pip package",
+                        subtitle: subtitle,
                         rightText: "v\(pkg.version)",
-                        badge: "[PIP]",
-                        badgeColor: Theme.blue,
-                        isSelected: state.selectedDevIds.contains(pkg.id)
+                        badge: badge,
+                        badgeColor: badgeColor,
+                        isSelected: state.selectedDevIds.contains(pkg.id),
+                        isProtected: pkg.isProtected
                     )
                 }
                 return (

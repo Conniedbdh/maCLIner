@@ -134,7 +134,8 @@ public enum TUIWidgets {
         }
 
         if !leftInfo.isEmpty && x < w - 12 {
-            x += buf.write(x: x, y: y, text: leftInfo, style: CellStyle(fg: Theme.muted), maxWidth: max(0, w - x - rightInfo.count - 3))
+            let rightW = ScreenBuffer.stringDisplayWidth(rightInfo)
+            x += buf.write(x: x, y: y, text: leftInfo, style: CellStyle(fg: Theme.muted), maxWidth: max(0, w - x - rightW - 3))
         }
 
         if !rightInfo.isEmpty {

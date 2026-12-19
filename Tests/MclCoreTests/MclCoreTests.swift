@@ -56,9 +56,22 @@ struct MclCoreTests {
         #expect(!trash.isSafeToDelete("/System/Library/CoreServices/Finder.app"))
         #expect(!trash.isSafeToDelete("/Applications"))
         #expect(!trash.isSafeToDelete("/Library"))
+        #expect(!trash.isSafeToDelete("/Library/Application Support"))
+        #expect(!trash.isSafeToDelete("\(homePath)/Documents"))
+        #expect(!trash.isSafeToDelete("\(homePath)/Library/Caches"))
         #expect(!trash.isSafeToDelete("/usr/local/bin/mcl"))
         #expect(!trash.isSafeToDelete("/tmp/mcl-cfg-test/config.json"))
         #expect(trash.isSafeToDelete("/tmp/safe-dummy-file.txt"))
+    }
+
+    @Test("ProcessRunner preserves Apple Silicon Homebrew PATH priority")
+    func augmentedPathPriority() {
+        let path = ProcessRunner.augmentedEnvironment["PATH"] ?? ""
+        let parts = path.split(separator: ":").map(String.init)
+        if let brewIdx = parts.firstIndex(of: "/opt/homebrew/bin"),
+           let usrLocalIdx = parts.firstIndex(of: "/usr/local/bin") {
+            #expect(brewIdx < usrLocalIdx)
+        }
     }
 
     @Test("AppPathsFetcher protects short app names (Arc/OBS) from false substring matches")
@@ -131,5 +144,67 @@ struct MclCoreTests {
         #expect(filtered.contains("Visual Studio Code"))
         #expect(filtered.contains("Xcode"))
         #expect(!filtered.contains("VLC"))
+    }
+
+    @Test("DevScanner marks Xcode/CLT/System pip packages as read-only protected")
+    func pipProtectionClassification() {
+        #expect(DevScanner.pipProtectionReason(
+            location: "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/site-packages"
+        ) == "Xcode")
+        #expect(DevScanner.pipProtectionReason(
+            location: "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/site-packages"
+        ) == "Xcode CLT")
+        #expect(DevScanner.pipProtectionReason(
+            location: "/System/Library/Frameworks/Python.framework/Versions/Current/lib/python3/site-packages"
+        ) == "System")
+        #expect(DevScanner.pipProtectionReason(
+            location: "\(homePath)/Library/Python/3.9/lib/python/site-packages"
+        ) == nil)
+        #expect(DevScanner.pipProtectionReason(
+            location: "/opt/homebrew/lib/python3.13/site-packages"
+        ) == nil)
+    }
+
+    @Test("DevScanner extracts concise error lines from verbose pip output")
+    func pipErrorExtraction() {
+        let permOut = """
+        Found existing installation: altgraph 0.17.2
+        Uninstalling altgraph-0.17.2:
+        ERROR: Exception:
+        Traceback (most recent call last):
+          File "/path/pip.py", line 10, in run
+        PermissionError: [Errno 13] Permission denied: '/Applications/Xcode.app/...'
+        WARNING: You are using pip version 21.2.4; however, version 26.0.1 is available.
+        """
+        #expect(DevScanner.extractPipErrorMessage(permOut).contains("PermissionError"))
+
+        let pep668 = """
+        ERROR: externally-managed-environment
+        WARNING: You are using pip version 24.0
+        """
+        #expect(DevScanner.extractPipErrorMessage(pep668) == "ERROR: externally-managed-environment")
+    }
+
+    @Test("SudoRunner foreground spawn preserves process group and exit status")
+    func sudoForegroundSpawn() {
+        let okCode = SudoRunner.spawnForegroundInteractive(
+            executable: "/bin/sh",
+            arguments: ["-c", "exit 0"]
+        )
+        #expect(okCode == 0)
+
+        let failCode = SudoRunner.spawnForegroundInteractive(
+            executable: "/bin/sh",
+            arguments: ["-c", "exit 7"]
+        )
+        #expect(failCode == 7)
+
+        // Verify child inherits parent's process group (unlike Foundation.Process which isolates pgid)
+        let parentPgrp = getpgrp()
+        let sameGroupCode = SudoRunner.spawnForegroundInteractive(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", "import os, sys; sys.exit(0 if os.getpgrp() == \(parentPgrp) else 1)"]
+        )
+        #expect(sameGroupCode == 0)
     }
 }

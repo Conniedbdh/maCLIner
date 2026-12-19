@@ -67,7 +67,8 @@ enum SelfUpdater {
             if let shaAsset = release.assets.first(where: {
                 $0.name.lowercased().hasSuffix(".sha256") || $0.name.lowercased() == "checksums.txt"
             }), let shaURL = URL(string: shaAsset.browser_download_url) {
-                if let (shaData, _) = try? await URLSession.shared.data(from: shaURL),
+                if let (shaData, shaResp) = try? await URLSession.shared.data(from: shaURL),
+                   (shaResp as? HTTPURLResponse)?.statusCode == 200,
                    let shaText = String(data: shaData, encoding: .utf8) {
                     let expected = extractExpectedSHA256(from: shaText, assetName: binaryAsset.name)
                     if let expected {
@@ -92,12 +93,21 @@ enum SelfUpdater {
 
             if FileManager.default.isWritableFile(atPath: parentDir) {
                 let backupPath = targetPath + ".old"
+                let hadExisting = FileManager.default.fileExists(atPath: targetPath)
                 try? FileManager.default.removeItem(atPath: backupPath)
-                if FileManager.default.fileExists(atPath: targetPath) {
+                if hadExisting {
                     try FileManager.default.moveItem(atPath: targetPath, toPath: backupPath)
                 }
-                try FileManager.default.moveItem(atPath: tmpURL.path, toPath: targetPath)
-                try? FileManager.default.removeItem(atPath: backupPath)
+                do {
+                    try FileManager.default.moveItem(atPath: tmpURL.path, toPath: targetPath)
+                    try? FileManager.default.removeItem(atPath: backupPath)
+                } catch {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    if hadExisting, FileManager.default.fileExists(atPath: backupPath) {
+                        try? FileManager.default.moveItem(atPath: backupPath, toPath: targetPath)
+                    }
+                    throw error
+                }
             } else {
                 let cmd = "/bin/mv -f \(shellQuote(tmpURL.path)) \(shellQuote(targetPath)) && /bin/chmod 755 \(shellQuote(targetPath))"
                 let res = SudoRunner.shared.runPrivilegedShell(

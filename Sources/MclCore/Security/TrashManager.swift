@@ -31,7 +31,14 @@ public final class TrashManager: Sendable {
             "/",
             "/Applications",
             "/Library",
+            "/Library/Application Support",
+            "/Library/Caches",
+            "/Library/LaunchAgents",
+            "/Library/LaunchDaemons",
+            "/Library/Preferences",
             "/System",
+            "/Users",
+            "/Users/Shared",
             "/usr",
             "/usr/local",
             "/usr/local/bin",
@@ -44,7 +51,19 @@ public final class TrashManager: Sendable {
             "/var",
             "/private",
             homePath,
+            "\(homePath)/Desktop",
+            "\(homePath)/Documents",
+            "\(homePath)/Downloads",
+            "\(homePath)/Movies",
+            "\(homePath)/Music",
+            "\(homePath)/Pictures",
             "\(homePath)/Library",
+            "\(homePath)/Library/Application Support",
+            "\(homePath)/Library/Caches",
+            "\(homePath)/Library/Containers",
+            "\(homePath)/Library/Group Containers",
+            "\(homePath)/Library/LaunchAgents",
+            "\(homePath)/Library/Preferences",
             "\(homePath)/Applications",
             "\(homePath)/.Trash",
             "\(homePath)/.config"
@@ -178,8 +197,17 @@ public final class TrashManager: Sendable {
             }
         }
 
+        let sudoMkdirCmd = "/bin/mkdir -p \(shellQuote(bundleFolderPath)) && /usr/sbin/chown \(getuid()):\(getgid()) \(shellQuote(bundleFolderPath))"
+        let sudoMoveChain = "\(sudoMkdirCmd) && \(mvCommands.joined(separator: " && "))"
+        let sudoFullCommand: String
+        if let preCommand, !preCommand.isEmpty {
+            sudoFullCommand = "\(preCommand) ; \(sudoMoveChain)"
+        } else {
+            sudoFullCommand = sudoMoveChain
+        }
+
         let sudoRes = sudoRunner.runPrivilegedShell(
-            fullCommand,
+            sudoFullCommand,
             reason: "Privileges needed to move \(safeURLs.count) protected item(s) to Trash."
         )
         if sudoRes.success {

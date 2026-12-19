@@ -21,7 +21,7 @@ public enum ProcessRunner {
         let existing = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         let extra = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "\(homePath)/.local/bin"]
         var parts = existing.split(separator: ":").map(String.init)
-        for p in extra where !parts.contains(p) {
+        for p in extra.reversed() where !parts.contains(p) {
             parts.insert(p, at: 0)
         }
         env["PATH"] = parts.joined(separator: ":")

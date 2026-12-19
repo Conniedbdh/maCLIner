@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public protocol SudoTTYDelegate: AnyObject, Sendable {
     func runInCookedMode<T: Sendable>(_ body: @Sendable () -> T) -> T
@@ -57,19 +58,11 @@ public final class SudoRunner: @unchecked Sendable {
             } else {
                 FileHandle.standardError.write(Data("\n[mcl] Administrator privileges required for system paths.\n".utf8))
             }
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            task.arguments = ["-v"]
-            task.standardInput = FileHandle.standardInput
-            task.standardOutput = FileHandle.standardOutput
-            task.standardError = FileHandle.standardError
-            do {
-                try task.run()
-                task.waitUntilExit()
-                return task.terminationStatus == 0
-            } catch {
-                return false
-            }
+            let status = Self.spawnForegroundInteractive(
+                executable: "/usr/bin/sudo",
+                arguments: ["-v"]
+            )
+            return status == 0
         }
 
         if let delegate = ttyDelegate {
@@ -115,29 +108,18 @@ public final class SudoRunner: @unchecked Sendable {
         }
     }
 
-    /// Runs an interactive command attached directly to the user's terminal (useful for brew cask installs needing sudo).
+    /// Runs an interactive command attached directly to the user's foreground TTY (useful for `sudo` & brew cask installs).
     public func runInteractiveInTTY(
         executable: String,
         arguments: [String],
         environment: [String: String]? = nil
     ) -> Int32 {
         let runner: @Sendable () -> Int32 = {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: executable)
-            task.arguments = arguments
-            if let environment {
-                task.environment = environment
-            }
-            task.standardInput = FileHandle.standardInput
-            task.standardOutput = FileHandle.standardOutput
-            task.standardError = FileHandle.standardError
-            do {
-                try task.run()
-                task.waitUntilExit()
-                return task.terminationStatus
-            } catch {
-                return -1
-            }
+            Self.spawnForegroundInteractive(
+                executable: executable,
+                arguments: arguments,
+                environment: environment
+            )
         }
 
         if let delegate = ttyDelegate {
@@ -145,5 +127,71 @@ public final class SudoRunner: @unchecked Sendable {
         } else {
             return runner()
         }
+    }
+
+    /// Spawns a child process in the *same* foreground process group as the caller via `posix_spawn`.
+    /// Unlike `Foundation.Process` (which sets `POSIX_SPAWN_SETPGROUP`, placing the child in a background
+    /// process group where `sudo`/TTY password prompts get stopped by `SIGTTIN`/`SIGTTOU`), this keeps
+    /// the child in the controlling terminal's foreground group so password input and Ctrl+C work natively.
+    public static func spawnForegroundInteractive(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil
+    ) -> Int32 {
+        var argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) }
+        argv.append(nil)
+        defer {
+            for ptr in argv {
+                if let ptr { free(ptr) }
+            }
+        }
+
+        let envDict = environment ?? ProcessInfo.processInfo.environment
+        var envp: [UnsafeMutablePointer<CChar>?] = envDict.map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+        defer {
+            for ptr in envp {
+                if let ptr { free(ptr) }
+            }
+        }
+
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else { return -1 }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        // Ensure child receives default SIGINT/SIGQUIT (so Ctrl+C cancels sudo cleanly)
+        // while the parent ignores them until the child exits.
+        var sigdef = sigset_t()
+        sigemptyset(&sigdef)
+        sigaddset(&sigdef, SIGINT)
+        sigaddset(&sigdef, SIGQUIT)
+        posix_spawnattr_setsigdefault(&attr, &sigdef)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+
+        let prevSigInt = signal(SIGINT, SIG_IGN)
+        let prevSigQuit = signal(SIGQUIT, SIG_IGN)
+        defer {
+            signal(SIGINT, prevSigInt)
+            signal(SIGQUIT, prevSigQuit)
+        }
+
+        var childPid: pid_t = 0
+        let spawnErr = posix_spawn(&childPid, executable, nil, &attr, &argv, &envp)
+        guard spawnErr == 0 else {
+            return -1
+        }
+
+        var status: Int32 = 0
+        while waitpid(childPid, &status, 0) < 0 {
+            if errno == EINTR { continue }
+            return -1
+        }
+
+        // POSIX wait status decoding: WIFEXITED -> WEXITSTATUS, WIFSIGNALED -> 128 + WTERMSIG
+        let termSig = status & 0x7F
+        if termSig == 0 {
+            return (status >> 8) & 0xFF
+        }
+        return 128 + termSig
     }
 }

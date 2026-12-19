@@ -44,6 +44,23 @@ public struct PipPackageItem: Identifiable, Hashable, Sendable {
     public var id: String { name }
     public let name: String
     public let version: String
+    public let location: String
+    public let isProtected: Bool
+    public let protectionReason: String?
+
+    public init(
+        name: String,
+        version: String,
+        location: String = "",
+        isProtected: Bool = false,
+        protectionReason: String? = nil
+    ) {
+        self.name = name
+        self.version = version
+        self.location = location
+        self.isProtected = isProtected
+        self.protectionReason = protectionReason
+    }
 }
 
 public enum DevScanner {
@@ -307,21 +324,136 @@ public enum DevScanner {
         }.value
     }
 
-    /// Lists installed Python pip packages via `pip3 list --format=json`.
+    /// Returns a human-readable protection reason if a pip package is bundled inside
+    /// an Apple/Xcode/system read-only toolchain rather than user or Homebrew site-packages.
+    public static func pipProtectionReason(location: String) -> String? {
+        let normalized = URL(fileURLWithPath: location).standardizedFileURL.path
+        guard !location.isEmpty else { return nil }
+        if normalized.hasPrefix("/Applications/Xcode") && normalized.contains(".app/") {
+            return "Xcode"
+        }
+        if normalized.hasPrefix("/Library/Developer/CommandLineTools/") {
+            return "Xcode CLT"
+        }
+        if normalized.hasPrefix("/System/") {
+            return "System"
+        }
+        return nil
+    }
+
+    /// Extracts a concise, user-facing error line from verbose pip stderr/stdout output.
+    public static func extractPipErrorMessage(_ output: String) -> String {
+        let lines = output
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        // Prefer concrete Python exception lines (e.g. PermissionError:) over generic "ERROR: Exception:" headers
+        if let excLine = lines.last(where: {
+            $0.contains("PermissionError") || $0.contains("Permission denied") || $0.contains("OSError")
+        }) {
+            return excLine
+        }
+        if let errLine = lines.last(where: {
+            $0.hasPrefix("ERROR:") && $0 != "ERROR: Exception:"
+        }) {
+            return errLine
+        }
+        // Skip pip upgrade warnings and generic usage headers
+        if let meaningful = lines.last(where: {
+            !$0.hasPrefix("WARNING:") && !$0.hasPrefix("You should consider upgrading")
+        }) {
+            return meaningful
+        }
+        return lines.first ?? "pip uninstall failed"
+    }
+
+    private static func resolvePipExecutable() -> (executable: String, baseArgs: [String])? {
+        let env = ProcessRunner.augmentedEnvironment
+        let pathDirs = (env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin")
+            .split(separator: ":")
+            .map(String.init)
+        let fm = FileManager.default
+        for dir in pathDirs {
+            let pip3 = (dir as NSString).appendingPathComponent("pip3")
+            if fm.isExecutableFile(atPath: pip3) {
+                return (pip3, [])
+            }
+        }
+        for dir in pathDirs {
+            let py3 = (dir as NSString).appendingPathComponent("python3")
+            if fm.isExecutableFile(atPath: py3) {
+                return (py3, ["-m", "pip"])
+            }
+        }
+        return nil
+    }
+
+    /// Lists installed Python pip packages via `pip3 list --format=json -v` (with fallback).
     public static func scanPipPackages() async -> [PipPackageItem] {
-        let res = await ProcessRunner.runShell("pip3 list --format=json 2>/dev/null || python3 -m pip list --format=json 2>/dev/null")
+        guard let pip = resolvePipExecutable() else { return [] }
+
+        var res = await ProcessRunner.run(
+            executable: pip.executable,
+            arguments: pip.baseArgs + ["list", "--format=json", "-v"]
+        )
+        if !res.succeeded {
+            res = await ProcessRunner.run(
+                executable: pip.executable,
+                arguments: pip.baseArgs + ["list", "--format=json"]
+            )
+        }
         guard res.succeeded, let data = res.stdout.data(using: .utf8) else { return [] }
-        struct RawPip: Decodable { let name: String; let version: String }
+
+        struct RawPip: Decodable {
+            let name: String
+            let version: String
+            let location: String?
+        }
         guard let decoded = try? JSONDecoder().decode([RawPip].self, from: data) else { return [] }
         return decoded
-            .map { PipPackageItem(name: $0.name, version: $0.version) }
+            .map { raw in
+                let loc = raw.location ?? ""
+                let reason = pipProtectionReason(location: loc)
+                return PipPackageItem(
+                    name: raw.name,
+                    version: raw.version,
+                    location: loc,
+                    isProtected: reason != nil,
+                    protectionReason: reason
+                )
+            }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     public static func uninstallPipPackages(_ names: [String]) async -> (success: Bool, output: String) {
         guard !names.isEmpty else { return (true, "") }
-        let quoted = names.map { shellQuote($0) }.joined(separator: " ")
-        let res = await ProcessRunner.runShell("pip3 uninstall -y --break-system-packages \(quoted) 2>&1 || pip3 uninstall -y \(quoted) 2>&1")
-        return (res.succeeded, res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let pip = resolvePipExecutable() else {
+            return (false, "pip3 not found")
+        }
+
+        // Try standard `pip uninstall -y` first so older pip (<23.0.1, e.g. Xcode pip 21.2.4)
+        // never fails with `no such option: --break-system-packages`.
+        let first = await ProcessRunner.run(
+            executable: pip.executable,
+            arguments: pip.baseArgs + ["uninstall", "-y"] + names
+        )
+        if first.succeeded {
+            return (true, "")
+        }
+
+        // Only retry with `--break-system-packages` on PEP 668 externally-managed environments (pip >= 23.0.1).
+        if first.combinedOutput.lowercased().contains("externally-managed-environment") {
+            let retry = await ProcessRunner.run(
+                executable: pip.executable,
+                arguments: pip.baseArgs + ["uninstall", "-y", "--break-system-packages"] + names
+            )
+            if retry.succeeded {
+                return (true, "")
+            }
+            return (false, extractPipErrorMessage(retry.combinedOutput))
+        }
+
+        return (false, extractPipErrorMessage(first.combinedOutput))
     }
 }

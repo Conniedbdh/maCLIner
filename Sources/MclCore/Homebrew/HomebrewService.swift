@@ -260,7 +260,17 @@ public enum HomebrewService {
             if res.succeeded {
                 removed += 1
             } else {
-                errors.append("\(pkg.name): \(firstMeaningfulLine(res.combinedOutput) ?? "failed")")
+                let lower = res.combinedOutput.lowercased()
+                if pkg.isCask && (lower.contains("sudo") || lower.contains("password")), let brew = brewExecutablePath {
+                    let code = SudoRunner.shared.runInteractiveInTTY(executable: brew, arguments: args, environment: brewEnv)
+                    if code == 0 {
+                        removed += 1
+                    } else {
+                        errors.append("\(pkg.name): uninstall failed (exit \(code))")
+                    }
+                } else {
+                    errors.append("\(pkg.name): \(firstMeaningfulLine(res.combinedOutput) ?? "failed")")
+                }
             }
         }
 
@@ -274,7 +284,15 @@ public enum HomebrewService {
     public static func upgrade(package: BrewPackage) async -> (success: Bool, message: String) {
         let args = package.isCask ? ["upgrade", "--cask", package.name] : ["upgrade", package.name]
         let res = await runBrew(args)
-        return (res.succeeded, res.succeeded ? "Upgraded \(package.name)" : (firstMeaningfulLine(res.combinedOutput) ?? "Upgrade failed"))
+        if res.succeeded {
+            return (true, "Upgraded \(package.name)")
+        }
+        let lower = res.combinedOutput.lowercased()
+        if package.isCask && (lower.contains("sudo") || lower.contains("password")), let brew = brewExecutablePath {
+            let code = SudoRunner.shared.runInteractiveInTTY(executable: brew, arguments: args, environment: brewEnv)
+            return (code == 0, code == 0 ? "Upgraded \(package.name)" : "Upgrade failed (exit \(code))")
+        }
+        return (false, firstMeaningfulLine(res.combinedOutput) ?? "Upgrade failed")
     }
 
     public static func upgradeAll() async -> (success: Bool, message: String) {
