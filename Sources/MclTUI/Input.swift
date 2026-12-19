@@ -1,0 +1,144 @@
+import Foundation
+import Darwin
+
+public enum KeyEvent: Equatable, Sendable {
+    case up
+    case down
+    case left
+    case right
+    case enter
+    case space
+    case tab
+    case backTab
+    case escape
+    case backspace
+    case delete
+    case pageUp
+    case pageDown
+    case home
+    case end
+    case ctrlC
+    case ctrlD
+    case ctrlR
+    case char(Character)
+}
+
+public enum InputReader {
+    /// Waits up to `timeoutMs` for input on STDIN and parses a key event. Returns `nil` on timeout.
+    public static func pollKey(timeoutMs: Int32 = 50) -> KeyEvent? {
+        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&pfd, 1, timeoutMs)
+        guard ready > 0, (pfd.revents & Int16(POLLIN)) != 0 else {
+            return nil
+        }
+
+        var first: UInt8 = 0
+        guard Darwin.read(STDIN_FILENO, &first, 1) == 1 else {
+            return nil
+        }
+
+        switch first {
+        case 0x03: return .ctrlC
+        case 0x04: return .ctrlD
+        case 0x12: return .ctrlR
+        case 0x09: return .tab
+        case 0x0D, 0x0A: return .enter
+        case 0x20: return .space
+        case 0x7F, 0x08: return .backspace
+        case 0x1B:
+            return parseEscapeSequence()
+        default:
+            if first < 0x20 {
+                return nil
+            }
+            // Decode UTF-8 multibyte sequence (supports Cyrillic, accents, etc.)
+            var bytes: [UInt8] = [first]
+            let expectedLen: Int
+            if first & 0x80 == 0 {
+                expectedLen = 1
+            } else if first & 0xE0 == 0xC0 {
+                expectedLen = 2
+            } else if first & 0xF0 == 0xE0 {
+                expectedLen = 3
+            } else if first & 0xF8 == 0xF0 {
+                expectedLen = 4
+            } else {
+                return nil
+            }
+
+            if expectedLen > 1 {
+                for _ in 1..<expectedLen {
+                    guard let b = readByte(timeoutMs: 15) else { break }
+                    bytes.append(b)
+                }
+            }
+
+            if let str = String(bytes: bytes, encoding: .utf8), let ch = str.first {
+                return .char(ch)
+            }
+            return nil
+        }
+    }
+
+    private static func readByte(timeoutMs: Int32) -> UInt8? {
+        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&pfd, 1, timeoutMs)
+        guard ready > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return nil }
+        var byte: UInt8 = 0
+        return Darwin.read(STDIN_FILENO, &byte, 1) == 1 ? byte : nil
+    }
+
+    private static func parseEscapeSequence() -> KeyEvent {
+        guard let next = readByte(timeoutMs: 20) else {
+            return .escape
+        }
+
+        if next == UInt8(ascii: "[") {
+            guard let code = readByte(timeoutMs: 20) else {
+                return .escape
+            }
+            switch code {
+            case UInt8(ascii: "A"): return .up
+            case UInt8(ascii: "B"): return .down
+            case UInt8(ascii: "C"): return .right
+            case UInt8(ascii: "D"): return .left
+            case UInt8(ascii: "H"): return .home
+            case UInt8(ascii: "F"): return .end
+            case UInt8(ascii: "Z"): return .backTab
+            case UInt8(ascii: "1")...UInt8(ascii: "9"):
+                var seq: [UInt8] = [code]
+                while let b = readByte(timeoutMs: 10) {
+                    seq.append(b)
+                    if b == UInt8(ascii: "~") || (b >= 0x40 && b <= 0x7E) {
+                        break
+                    }
+                    if seq.count > 12 { break }
+                }
+                let s = String(bytes: seq, encoding: .ascii) ?? ""
+                switch s {
+                case "3~": return .delete
+                case "5~": return .pageUp
+                case "6~": return .pageDown
+                case "1~", "7~": return .home
+                case "4~", "8~": return .end
+                default: return .escape
+                }
+            default:
+                return .escape
+            }
+        } else if next == UInt8(ascii: "O") {
+            guard let code = readByte(timeoutMs: 20) else { return .escape }
+            switch code {
+            case UInt8(ascii: "A"): return .up
+            case UInt8(ascii: "B"): return .down
+            case UInt8(ascii: "C"): return .right
+            case UInt8(ascii: "D"): return .left
+            case UInt8(ascii: "H"): return .home
+            case UInt8(ascii: "F"): return .end
+            default: return .escape
+            }
+        }
+
+        return .escape
+    }
+}
