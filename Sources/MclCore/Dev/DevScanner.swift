@@ -202,7 +202,6 @@ public enum DevScanner {
             TemplateItem("~/Library/Developer/Xcode/watchOS DeviceSupport/", category: .cache),
             TemplateItem("~/Library/Developer/Xcode/macOS DeviceSupport/", category: .cache),
             TemplateItem("~/Library/Developer/CoreSimulator/Devices/", category: .userData, badge: "Simulators"),
-            TemplateItem("~/Library/Developer/Xcode/Archives/", category: .userData, badge: "Archives"),
             TemplateItem("~/Library/Developer/Xcode/UserData/", category: .userData, badge: "Settings")
         ]),
         TemplateEnv(name: "Yarn", items: [
@@ -240,6 +239,7 @@ public enum DevScanner {
                     if !includeUserData && tpl.category == .userData { continue }
                     for resolvedPath in resolveWildcard(tpl.path, fm: fm) {
                         let norm = resolvedPath.hasSuffix("/") ? String(resolvedPath.dropLast()) : resolvedPath
+                        guard TrashManager.shared.isSafeToDelete(norm) else { continue }
                         guard seen.insert(norm).inserted else { continue }
                         resolved.append(ResolvedCandidate(
                             envName: env.name,
@@ -326,6 +326,12 @@ public enum DevScanner {
         return !FileManager.default.fileExists(atPath: "/Volumes/\(volumeName)")
     }
 
+    /// Returns `true` if a workspace target path should not be treated as orphaned
+    /// (e.g. on an unmounted external volume or inside cloud-synced storage).
+    public static func shouldSkipOrphanedWorkspacePath(_ path: String) -> Bool {
+        isOnUnmountedExternalVolume(path) || isCloudStoragePath(path)
+    }
+
     /// Scans VS Code & Cursor workspaceStorage for orphaned entries whose target project directory no longer exists.
     public static func scanOrphanedWorkspaces() async -> [OrphanedWorkspaceItem] {
         struct RawWorkspace: Sendable {
@@ -353,7 +359,7 @@ public enum DevScanner {
                           let rawURI = (obj["folder"] as? String) ?? (obj["workspace"] as? String),
                           let clean = parseWorkspaceFileURI(rawURI) else { continue }
 
-                    if isOnUnmountedExternalVolume(clean) { continue }
+                    if shouldSkipOrphanedWorkspacePath(clean) { continue }
 
                     if !fm.fileExists(atPath: clean) {
                         found.append(RawWorkspace(ide: ide, dir: dir, wsPath: wsPath, missingPath: clean))
@@ -377,6 +383,14 @@ public enum DevScanner {
         return results.compactMap { $0 }.sorted { $0.size > $1.size }
     }
 
+    private static let protectedPipPackageNames: Set<String> = ["pip", "setuptools", "wheel"]
+
+    private static func normalizedPipBaseName(_ rawName: String) -> String {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.split(maxSplits: 1, whereSeparator: { "=<>!~;[".contains($0) }).first.map(String.init) ?? trimmed
+        return base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     /// Returns a human-readable protection reason if a pip package is bundled inside
     /// an Apple/Xcode/system read-only toolchain rather than user or Homebrew site-packages.
     public static func pipProtectionReason(location: String) -> String? {
@@ -392,6 +406,112 @@ public enum DevScanner {
             return "System"
         }
         return nil
+    }
+
+    /// Returns a human-readable protection reason if a pip package is a core Python packaging tool,
+    /// managed by Homebrew, or bundled inside an Apple/Xcode/system toolchain.
+    public static func pipProtectionReason(name: String, location: String) -> String? {
+        if protectedPipPackageNames.contains(normalizedPipBaseName(name)) {
+            return "Core Python"
+        }
+        if let systemReason = pipProtectionReason(location: location) {
+            return systemReason
+        }
+        if !location.isEmpty {
+            let normalized = URL(fileURLWithPath: location).standardizedFileURL.path.lowercased()
+            if normalized == "/opt/homebrew" || normalized.hasPrefix("/opt/homebrew/")
+                || normalized == "/usr/local/cellar" || normalized.hasPrefix("/usr/local/cellar/")
+                || normalized == "/usr/local/opt" || normalized.hasPrefix("/usr/local/opt/") {
+                return "Homebrew"
+            }
+        }
+        return nil
+    }
+
+    /// Returns `true` if `prefix` contains a PEP 668 `EXTERNALLY-MANAGED` marker inside `lib/python*/`
+    /// (or inside a nested `Frameworks/Python.framework/Versions/*/lib/python*/`).
+    public static func hasExternallyManagedMarker(inPrefix prefix: String) -> Bool {
+        let fm = FileManager.default
+        guard !prefix.isEmpty else { return false }
+
+        func checkLibDir(_ libPath: String) -> Bool {
+            guard let entries = try? fm.contentsOfDirectory(atPath: libPath) else { return false }
+            for entry in entries where entry.hasPrefix("python") {
+                let marker = ((libPath as NSString).appendingPathComponent(entry) as NSString)
+                    .appendingPathComponent("EXTERNALLY-MANAGED")
+                if fm.fileExists(atPath: marker) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if checkLibDir((prefix as NSString).appendingPathComponent("lib")) {
+            return true
+        }
+
+        let versionsDir = (prefix as NSString).appendingPathComponent("Frameworks/Python.framework/Versions")
+        if let versions = try? fm.contentsOfDirectory(atPath: versionsDir) {
+            for ver in versions where !ver.hasPrefix(".") {
+                let verLib = ((versionsDir as NSString).appendingPathComponent(ver) as NSString)
+                    .appendingPathComponent("lib")
+                if checkLibDir(verLib) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Checks whether the resolved `pip3`/`python3` prefix has a PEP 668 `EXTERNALLY-MANAGED` marker file.
+    public static func isExternallyManagedPipEnvironment() -> Bool {
+        guard let pip = resolvePipExecutable() else { return false }
+        let fm = FileManager.default
+
+        let rawBinDir = (pip.executable as NSString).deletingLastPathComponent
+        let rawPrefix = (rawBinDir as NSString).deletingLastPathComponent
+        // PEP 668 explicitly exempts virtual environments containing pyvenv.cfg.
+        if !rawPrefix.isEmpty,
+           fm.fileExists(atPath: (rawPrefix as NSString).appendingPathComponent("pyvenv.cfg")) {
+            return false
+        }
+
+        var candidateExecs: [String] = [pip.executable]
+        let resolvedExec = URL(fileURLWithPath: pip.executable).resolvingSymlinksInPath().path
+        if resolvedExec != pip.executable {
+            candidateExecs.append(resolvedExec)
+        }
+
+        // If pip3 is a script with a `#!<python>` shebang, also check its interpreter's prefix.
+        if let handle = FileHandle(forReadingAtPath: resolvedExec) {
+            defer { try? handle.close() }
+            if let headerData = try? handle.read(upToCount: 256),
+               let header = String(data: headerData, encoding: .utf8),
+               header.hasPrefix("#!") {
+                let firstLine = header.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+                let shebang = firstLine.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                let parts = shebang.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+                if let first = parts.first {
+                    let interp = (first == "/usr/bin/env" && parts.count > 1) ? parts[1] : first
+                    if interp.hasPrefix("/") {
+                        candidateExecs.append(interp)
+                        let resolvedInterp = URL(fileURLWithPath: interp).resolvingSymlinksInPath().path
+                        candidateExecs.append(resolvedInterp)
+                    }
+                }
+            }
+        }
+
+        var checkedPrefixes = Set<String>()
+        for execPath in candidateExecs {
+            let binDir = (execPath as NSString).deletingLastPathComponent
+            let prefix = (binDir as NSString).deletingLastPathComponent
+            guard !prefix.isEmpty, prefix != "/", checkedPrefixes.insert(prefix).inserted else { continue }
+            if hasExternallyManagedMarker(inPrefix: prefix) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Extracts a concise, user-facing error line from verbose pip stderr/stdout output.
@@ -467,7 +587,7 @@ public enum DevScanner {
         return decoded
             .map { raw in
                 let loc = raw.location ?? ""
-                let reason = pipProtectionReason(location: loc)
+                let reason = pipProtectionReason(name: raw.name, location: loc)
                 return PipPackageItem(
                     name: raw.name,
                     version: raw.version,
@@ -479,8 +599,15 @@ public enum DevScanner {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    public static func uninstallPipPackages(_ names: [String]) async -> (success: Bool, output: String) {
+    public static func uninstallPipPackages(
+        _ names: [String],
+        allowBreakSystemPackages: Bool = false
+    ) async -> (success: Bool, output: String) {
         guard !names.isEmpty else { return (true, "") }
+        let blocked = names.filter { pipProtectionReason(name: $0, location: "") != nil }
+        if !blocked.isEmpty {
+            return (false, "Refused to uninstall protected Python package(s): \(blocked.joined(separator: ", "))")
+        }
         guard let pip = resolvePipExecutable() else {
             return (false, "pip3 not found")
         }
@@ -495,8 +622,12 @@ public enum DevScanner {
             return (true, "")
         }
 
-        // Only retry with `--break-system-packages` on PEP 668 externally-managed environments (pip >= 23.0.1).
+        // Only retry with `--break-system-packages` on PEP 668 externally-managed environments
+        // when explicitly approved by the caller.
         if first.combinedOutput.lowercased().contains("externally-managed-environment") {
+            guard allowBreakSystemPackages else {
+                return (false, "PEP 668 externally-managed environment — explicit --break-system-packages confirmation required")
+            }
             let retry = await ProcessRunner.run(
                 executable: pip.executable,
                 arguments: pip.baseArgs + ["uninstall", "-y", "--break-system-packages"] + names

@@ -34,7 +34,6 @@ public struct MclConfig: Codable, Equatable, Sendable {
     public var searchSensitivity: SearchSensitivityLevel
     public var searchTextContent: Bool
     public var brewCleanupOnAppUninstall: Bool
-    public var confirmBeforeDelete: Bool
     public var customAppFolders: [String]
 
     public static let defaultAppFolders: [String] = [
@@ -46,7 +45,6 @@ public struct MclConfig: Codable, Equatable, Sendable {
         searchSensitivity: .strict,
         searchTextContent: false,
         brewCleanupOnAppUninstall: false,
-        confirmBeforeDelete: true,
         customAppFolders: defaultAppFolders
     )
 
@@ -54,14 +52,27 @@ public struct MclConfig: Codable, Equatable, Sendable {
         searchSensitivity: SearchSensitivityLevel = .strict,
         searchTextContent: Bool = false,
         brewCleanupOnAppUninstall: Bool = false,
-        confirmBeforeDelete: Bool = true,
         customAppFolders: [String] = MclConfig.defaultAppFolders
     ) {
         self.searchSensitivity = searchSensitivity
         self.searchTextContent = searchTextContent
         self.brewCleanupOnAppUninstall = brewCleanupOnAppUninstall
-        self.confirmBeforeDelete = confirmBeforeDelete
         self.customAppFolders = customAppFolders
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case searchSensitivity
+        case searchTextContent
+        case brewCleanupOnAppUninstall
+        case customAppFolders
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.searchSensitivity = try container.decodeIfPresent(SearchSensitivityLevel.self, forKey: .searchSensitivity) ?? .strict
+        self.searchTextContent = try container.decodeIfPresent(Bool.self, forKey: .searchTextContent) ?? false
+        self.brewCleanupOnAppUninstall = try container.decodeIfPresent(Bool.self, forKey: .brewCleanupOnAppUninstall) ?? false
+        self.customAppFolders = try container.decodeIfPresent([String].self, forKey: .customAppFolders) ?? MclConfig.defaultAppFolders
     }
 
     /// Expanded filesystem paths for scanning apps.
@@ -91,7 +102,7 @@ public final class ConfigStore: @unchecked Sendable {
         let dir = configDirectoryURL ?? URL(fileURLWithPath: "\(homePath)/.config/mcl", isDirectory: true)
         self.configDirectoryURL = dir
         self.configFileURL = dir.appendingPathComponent("config.json")
-        self.cachedConfig = Self.loadFromDisk(fileURL: self.configFileURL)
+        self.cachedConfig = Self.loadOrResetConfig(at: self.configFileURL)
     }
 
     public var current: MclConfig {
@@ -102,7 +113,7 @@ public final class ConfigStore: @unchecked Sendable {
 
     @discardableResult
     public func reload() -> MclConfig {
-        let loaded = Self.loadFromDisk(fileURL: configFileURL)
+        let loaded = Self.loadOrResetConfig(at: configFileURL)
         lock.lock()
         cachedConfig = loaded
         lock.unlock()
@@ -143,13 +154,24 @@ public final class ConfigStore: @unchecked Sendable {
         }
     }
 
-    private static func loadFromDisk(fileURL: URL) -> MclConfig {
+    /// Loads `MclConfig` from `fileURL`. When decoding fails on an existing file (corrupted JSON),
+    /// preserves the broken bytes as `<filename>.bak` (e.g. `config.json.bak`, atomically replacing
+    /// any stale backup) before resetting `fileURL` to `MclConfig.default`.
+    public static func loadOrResetConfig(at fileURL: URL) -> MclConfig {
         guard let data = try? Data(contentsOf: fileURL) else {
             return .default
         }
         do {
             return try JSONDecoder().decode(MclConfig.self, from: data)
         } catch {
+            let backupURL = fileURL.appendingPathExtension("bak")
+            if (try? data.write(to: backupURL, options: .atomic)) != nil {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let defaultData = try? encoder.encode(MclConfig.default) {
+                    try? defaultData.write(to: fileURL, options: .atomic)
+                }
+            }
             return .default
         }
     }

@@ -13,13 +13,6 @@ public enum KeyEvent: Equatable, Sendable {
     case escape
     case backspace
     case delete
-    case pageUp
-    case pageDown
-    case home
-    case end
-    case ctrlC
-    case ctrlD
-    case ctrlR
     case char(Character)
 }
 
@@ -38,9 +31,6 @@ public enum InputReader {
         }
 
         switch first {
-        case 0x03: return .ctrlC
-        case 0x04: return .ctrlD
-        case 0x12: return .ctrlR
         case 0x09: return .tab
         case 0x0D, 0x0A: return .enter
         case 0x20: return .space
@@ -88,57 +78,49 @@ public enum InputReader {
         return Darwin.read(STDIN_FILENO, &byte, 1) == 1 ? byte : nil
     }
 
-    private static func parseEscapeSequence() -> KeyEvent {
+    private static func parseEscapeSequence() -> KeyEvent? {
         guard let next = readByte(timeoutMs: 20) else {
             return .escape
         }
 
         if next == UInt8(ascii: "[") {
             guard let code = readByte(timeoutMs: 20) else {
-                return .escape
+                return nil
             }
             switch code {
             case UInt8(ascii: "A"): return .up
             case UInt8(ascii: "B"): return .down
             case UInt8(ascii: "C"): return .right
             case UInt8(ascii: "D"): return .left
-            case UInt8(ascii: "H"): return .home
-            case UInt8(ascii: "F"): return .end
             case UInt8(ascii: "Z"): return .backTab
-            case UInt8(ascii: "1")...UInt8(ascii: "9"):
+            case 0x30...0x3F:
+                // Drain full CSI parameter sequence so unhandled keys don't leak trailing bytes
                 var seq: [UInt8] = [code]
                 while let b = readByte(timeoutMs: 10) {
                     seq.append(b)
-                    if b == UInt8(ascii: "~") || (b >= 0x40 && b <= 0x7E) {
+                    if b >= 0x40 && b <= 0x7E {
                         break
                     }
                     if seq.count > 12 { break }
                 }
-                let s = String(bytes: seq, encoding: .ascii) ?? ""
-                switch s {
-                case "3~": return .delete
-                case "5~": return .pageUp
-                case "6~": return .pageDown
-                case "1~", "7~": return .home
-                case "4~", "8~": return .end
-                default: return .escape
+                if seq == [UInt8(ascii: "3"), UInt8(ascii: "~")] {
+                    return .delete
                 }
+                return nil
             default:
-                return .escape
+                return nil
             }
         } else if next == UInt8(ascii: "O") {
-            guard let code = readByte(timeoutMs: 20) else { return .escape }
+            guard let code = readByte(timeoutMs: 20) else { return nil }
             switch code {
             case UInt8(ascii: "A"): return .up
             case UInt8(ascii: "B"): return .down
             case UInt8(ascii: "C"): return .right
             case UInt8(ascii: "D"): return .left
-            case UInt8(ascii: "H"): return .home
-            case UInt8(ascii: "F"): return .end
-            default: return .escape
+            default: return nil
             }
         }
 
-        return .escape
+        return nil
     }
 }

@@ -1,5 +1,97 @@
 import Foundation
 
+/// Strips ANSI/VT escape sequences, C0/C1 control characters, and Unicode Bidi
+/// override/isolate characters so untrusted file, app, or package names cannot
+/// spoof paths or corrupt TUI layout.
+public func sanitizeDisplayName(_ raw: String) -> String {
+    guard !raw.isEmpty else { return raw }
+    let scalars = Array(raw.unicodeScalars)
+    let count = scalars.count
+    var out = String.UnicodeScalarView()
+    out.reserveCapacity(count)
+
+    var i = 0
+    while i < count {
+        let v = scalars[i].value
+
+        // ESC-introduced ANSI/VT escape sequences
+        if v == 0x1B {
+            i += 1
+            guard i < count else { break }
+            let next = scalars[i].value
+            if next == 0x5B {
+                // CSI: ESC [ [0-9:;<=>?]* [ -/]* [@-~]
+                i += 1
+                while i < count, (0x30...0x3F).contains(scalars[i].value) { i += 1 }
+                while i < count, (0x20...0x2F).contains(scalars[i].value) { i += 1 }
+                if i < count, (0x40...0x7E).contains(scalars[i].value) { i += 1 }
+            } else if next == 0x5D {
+                // OSC: ESC ] ... (BEL | ST)
+                i += 1
+                while i < count {
+                    let c = scalars[i].value
+                    if c == 0x07 || c == 0x9C {
+                        i += 1
+                        break
+                    }
+                    if c == 0x1B {
+                        if i + 1 < count && scalars[i + 1].value == 0x5C {
+                            i += 2
+                        }
+                        break
+                    }
+                    i += 1
+                }
+            } else if next == 0x50 || next == 0x58 || next == 0x5E || next == 0x5F {
+                // DCS (P), SOS (X), PM (^), APC (_): consume to ST if present, else consume 2 bytes
+                var scan = i + 1
+                var foundEnd: Int? = nil
+                while scan < count {
+                    let c = scalars[scan].value
+                    if c == 0x07 || c == 0x9C {
+                        foundEnd = scan + 1
+                        break
+                    }
+                    if c == 0x1B && scan + 1 < count && scalars[scan + 1].value == 0x5C {
+                        foundEnd = scan + 2
+                        break
+                    }
+                    scan += 1
+                }
+                i = foundEnd ?? (i + 1)
+            } else if (0x20...0x2F).contains(next) {
+                // nF escape sequence (e.g. ESC ( B)
+                i += 1
+                while i < count, (0x20...0x2F).contains(scalars[i].value) { i += 1 }
+                if i < count, (0x30...0x7E).contains(scalars[i].value) { i += 1 }
+            } else if (0x30...0x7E).contains(next) {
+                // 2-byte ESC sequence (e.g. ESC c, ESC 7, ESC M)
+                i += 1
+            }
+            continue
+        }
+
+        // C0 (0x00...0x1F, 0x7F) and C1 (0x80...0x9F) control characters
+        if v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+            i += 1
+            continue
+        }
+
+        // Unicode Bidi override / isolate / directional mark characters
+        if (v >= 0x202A && v <= 0x202E)
+            || (v >= 0x2066 && v <= 0x2069)
+            || v == 0x200E || v == 0x200F || v == 0x061C {
+            i += 1
+            continue
+        }
+
+        out.append(scalars[i])
+        i += 1
+    }
+
+    return String(out)
+}
+
 public enum ANSIColor: Equatable, Sendable {
     case `default`
     case indexed(UInt8)
@@ -146,7 +238,10 @@ public final class ScreenBuffer {
 
         var col = 0
         let rowOffset = y * width
-        let sanitized = text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\t", with: " ")
+        let normalizedLine = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        let sanitized = sanitizeDisplayName(normalizedLine)
 
         for ch in sanitized {
             let cw = Self.displayWidth(of: ch)
@@ -176,7 +271,7 @@ public final class ScreenBuffer {
     public static func displayWidth(of ch: Character) -> Int {
         guard let first = ch.unicodeScalars.first else { return 0 }
         let v = first.value
-        if v < 0x20 || v == 0x7F { return 0 }
+        if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) { return 0 }
         // Emoji & wide pictographs
         if v >= 0x1F300 && v <= 0x1FAFF { return 2 }
         if v >= 0x2600 && v <= 0x26FF {
@@ -198,7 +293,7 @@ public final class ScreenBuffer {
     }
 
     public static func stringDisplayWidth(_ text: String) -> Int {
-        text.reduce(0) { $0 + displayWidth(of: $1) }
+        sanitizeDisplayName(text).reduce(0) { $0 + displayWidth(of: $1) }
     }
 }
 

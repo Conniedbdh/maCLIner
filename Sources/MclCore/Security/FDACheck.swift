@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct FDAStatus: Sendable {
     public let hasFullDiskAccess: Bool
@@ -15,7 +16,14 @@ public struct FDAStatus: Sendable {
 public enum FDACheck {
     public static func check() -> FDAStatus {
         let tccPath = "/Library/Application Support/com.apple.TCC/TCC.db"
-        let hasFDA = FileManager.default.isReadableFile(atPath: tccPath)
+        let fd = Darwin.open(tccPath, O_RDONLY)
+        let hasFDA: Bool
+        if fd >= 0 {
+            Darwin.close(fd)
+            hasFDA = true
+        } else {
+            hasFDA = false
+        }
         let env = ProcessInfo.processInfo.environment
         let term = env["TERM_PROGRAM"]
             ?? env["LC_TERMINAL"]

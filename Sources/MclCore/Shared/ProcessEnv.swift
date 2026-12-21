@@ -15,16 +15,53 @@ public struct ProcessResult: Sendable {
 }
 
 public enum ProcessRunner {
-    /// Standard PATH augmented with Apple Silicon Homebrew and common CLI directories.
+    /// Strict macOS system PATH for privileged and system-tool commands so user-writable
+    /// directories can never shadow `/usr/bin`, `/bin`, `/usr/sbin`, or `/sbin`.
+    public static let systemPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+    /// Minimal trusted environment for system & privileged commands (`/usr/bin:/bin:/usr/sbin:/sbin` only).
+    public static var systemEnvironment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = systemPath
+        env["HOME"] = homePath
+        return env
+    }
+
+    /// PATH for developer tools (Homebrew, pip3): preserves Apple Silicon Homebrew priority
+    /// (`/opt/homebrew/bin` before `/usr/local/bin`) while placing trusted system directories
+    /// (`/usr/bin:/bin:/usr/sbin:/sbin`) ahead of user-writable directories such as `~/.local/bin`.
     public static var augmentedEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment
-        let existing = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        let extra = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "\(homePath)/.local/bin"]
-        var parts = existing.split(separator: ":").map(String.init)
-        for p in extra.reversed() where !parts.contains(p) {
-            parts.insert(p, at: 0)
+        let existing = env["PATH"] ?? systemPath
+
+        let brewDirs = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+        let systemDirs = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let userLocalBin = "\(homePath)/.local/bin"
+
+        var ordered: [String] = []
+        var seen = Set<String>()
+
+        func appendIfNew(_ dir: String) {
+            guard !dir.isEmpty, dir.hasPrefix("/"), seen.insert(dir).inserted else { return }
+            ordered.append(dir)
         }
-        env["PATH"] = parts.joined(separator: ":")
+
+        // 1. Homebrew toolchain prefixes (Apple Silicon priority before /usr/local/bin)
+        for dir in brewDirs {
+            appendIfNew(dir)
+        }
+        // 2. Trusted macOS system directories (never shadowed by ~/.local/bin or caller PATH)
+        for dir in systemDirs {
+            appendIfNew(dir)
+        }
+        // 3. Remaining absolute directories from caller's PATH (drop relative entries like ".")
+        for raw in existing.split(separator: ":") {
+            appendIfNew(String(raw))
+        }
+        // 4. User-local bin appended last, never ahead of system directories
+        appendIfNew(userLocalBin)
+
+        env["PATH"] = ordered.joined(separator: ":")
         env["HOME"] = homePath
         return env
     }
@@ -99,11 +136,25 @@ public enum ProcessRunner {
         }.value
     }
 
-    public static func runShell(_ command: String) async -> ProcessResult {
-        await run(executable: "/bin/sh", arguments: ["-c", command])
+    public static func runShell(
+        _ command: String,
+        environment: [String: String]? = nil
+    ) async -> ProcessResult {
+        await run(
+            executable: "/bin/sh",
+            arguments: ["-c", command],
+            environment: environment ?? systemEnvironment
+        )
     }
 
-    public static func runShellSync(_ command: String) -> ProcessResult {
-        runSync(executable: "/bin/sh", arguments: ["-c", command])
+    public static func runShellSync(
+        _ command: String,
+        environment: [String: String]? = nil
+    ) -> ProcessResult {
+        runSync(
+            executable: "/bin/sh",
+            arguments: ["-c", command],
+            environment: environment ?? systemEnvironment
+        )
     }
 }

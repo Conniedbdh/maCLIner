@@ -24,11 +24,17 @@ public struct PKGInfo: Identifiable, Hashable, Sendable {
 }
 
 /// Manages macOS `.pkg` receipts & BOM files using dynamically loaded `PackageKit.framework`
-/// (`dlopen` + ObjC runtime — zero private SDK linking needed!) with automatic `pkgutil`/`lsbom` fallback.
+/// (`dlopen` + ObjC runtime — zero private SDK linking needed!) with automatic `/usr/sbin/pkgutil`/`/usr/bin/lsbom` fallback.
 public enum PKGManager {
     private static let packageKitLoaded: Bool = {
         dlopen("/System/Library/PrivateFrameworks/PackageKit.framework/PackageKit", RTLD_NOW) != nil
     }()
+
+    private struct ReceiptEntry: Sendable {
+        let packageId: String
+        let installLocation: String
+        let bomPath: String?
+    }
 
     public static func listPackages(volume: String = "/") async -> [PKGInfo] {
         await Task.detached(priority: .userInitiated) {
@@ -62,50 +68,142 @@ public enum PKGManager {
         return path
     }
 
+    /// Parses raw `/usr/bin/lsbom -f -s` or `/usr/sbin/pkgutil --only-files --files` output into normalized absolute paths.
+    /// Filters AppleDouble resource forks (`lastPathComponent.hasPrefix("._")`) and `.DS_Store` without
+    /// falsely rejecting paths that merely contain `._` in an intermediate directory or filename.
+    public static func parseBOMListing(_ output: String, installPrefix: String) -> [String] {
+        let prefix = normalizeInstallPrefix(installPrefix)
+        return output
+            .components(separatedBy: .newlines)
+            .compactMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else { return nil }
+                let cleaned = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+                guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
+                let abs = cleaned.hasPrefix("/") ? cleaned : (prefix + cleaned)
+                guard let normalized = normalizeAbsolutePath(abs) else { return nil }
+                let lastComponent = (normalized as NSString).lastPathComponent
+                if lastComponent.hasPrefix("._") || lastComponent == ".DS_Store" {
+                    return nil
+                }
+                return normalized
+            }
+    }
+
+    /// Canonicalizes a path for cross-package BOM ownership comparison (case-insensitive APFS + macOS firmlinks).
+    public static func canonicalBOMPathKey(_ path: String) -> String {
+        guard let norm = normalizeAbsolutePath(path) else {
+            return path.lowercased()
+        }
+        var lower = norm.lowercased()
+        let dataPrefix = "/system/volumes/data"
+        if lower.hasPrefix(dataPrefix + "/") {
+            lower = String(lower.dropFirst(dataPrefix.count))
+        }
+        if lower == "/var" || lower.hasPrefix("/var/") {
+            return "/private" + lower
+        }
+        if lower == "/etc" || lower.hasPrefix("/etc/") {
+            return "/private" + lower
+        }
+        if lower == "/tmp" || lower.hasPrefix("/tmp/") {
+            return "/private" + lower
+        }
+        return lower
+    }
+
+    /// Filters out any candidate files that are still claimed by another installed package in `sharedBOMIndex`.
+    public static func filterUnsharedFiles(
+        _ candidateFiles: [String],
+        excludingPackageId: String,
+        sharedBOMIndex: [String: Set<String>]
+    ) -> (unshared: [String], skippedSharedCount: Int) {
+        var unshared: [String] = []
+        unshared.reserveCapacity(candidateFiles.count)
+        var skippedShared = 0
+        for file in candidateFiles {
+            let key = canonicalBOMPathKey(file)
+            if let owners = sharedBOMIndex[key],
+               owners.contains(where: { $0 != excludingPackageId }) {
+                skippedShared += 1
+                continue
+            }
+            unshared.append(file)
+        }
+        return (unshared, skippedShared)
+    }
+
+    /// Builds a shared BOM ownership index across all installed `.pkg` receipts (including Apple system receipts)
+    /// mapping canonical file paths to the set of claiming package IDs.
+    public static func buildSharedBOMIndex(
+        excludingPackageId: String? = nil,
+        volume: String = "/"
+    ) async -> [String: Set<String>] {
+        let entries: [ReceiptEntry] = await Task.detached(priority: .userInitiated) {
+            loadAllReceiptEntries(volume: volume)
+        }.value
+
+        let targets = entries.filter { entry in
+            if let excludingPackageId, entry.packageId == excludingPackageId {
+                return false
+            }
+            return true
+        }
+
+        struct PackageBOMResult: Sendable {
+            let packageId: String
+            let files: [String]
+        }
+
+        let perPackageFiles: [PackageBOMResult] = await parallelMap(targets, maxConcurrency: 8) { entry in
+            let files = readBOMFilesSync(
+                packageId: entry.packageId,
+                installLocation: entry.installLocation,
+                bomPath: entry.bomPath
+            )
+            return PackageBOMResult(packageId: entry.packageId, files: files)
+        }
+
+        var index: [String: Set<String>] = [:]
+        for item in perPackageFiles {
+            for file in item.files {
+                let key = canonicalBOMPathKey(file)
+                index[key, default: []].insert(item.packageId)
+            }
+        }
+        return index
+    }
+
     public static func loadBOMFiles(for package: PKGInfo) async -> [String] {
         await Task.detached(priority: .userInitiated) {
-            let prefix = normalizeInstallPrefix(package.installLocation)
-
-            func parseListing(_ output: String) -> [String] {
-                output
-                    .components(separatedBy: .newlines)
-                    .compactMap { raw -> String? in
-                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("._") else { return nil }
-                        let cleaned = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
-                        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
-                        let abs = cleaned.hasPrefix("/") ? cleaned : (prefix + cleaned)
-                        return URL(fileURLWithPath: abs).standardizedFileURL.path
-                    }
-            }
-
-            // Try lsbom directly on the .bom receipt (fast and returns files only via `-f`)
-            if let bomPath = package.receiptStoragePaths.first(where: { $0.hasSuffix(".bom") }),
-               FileManager.default.fileExists(atPath: bomPath) {
-                let res = ProcessRunner.runSync(executable: "/usr/bin/lsbom", arguments: ["-f", "-s", bomPath])
-                if res.succeeded {
-                    return parseListing(res.stdout)
-                }
-            }
-
-            // Fallback: pkgutil --only-files --files (never return shared directories!)
-            let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--only-files", "--files", package.packageId])
-            guard res.succeeded else { return [] }
-            return parseListing(res.stdout)
+            let bomPath = package.receiptStoragePaths.first(where: { $0.hasSuffix(".bom") })
+            return readBOMFilesSync(
+                packageId: package.packageId,
+                installLocation: package.installLocation,
+                bomPath: bomPath
+            )
         }.value
     }
 
-    /// Forgets a package receipt by moving its receipt files to Trash (uses `sudo` for `/var/db/receipts`).
+    /// Forgets a package receipt by moving its receipt files to Trash (uses `sudo` for `/private/var/db/receipts`).
     public static func forgetPackage(_ package: PKGInfo) async -> TrashResult {
         await Task.detached(priority: .userInitiated) {
-            guard !package.isProtected else {
+            guard !package.isProtected, !package.packageId.lowercased().hasPrefix("com.apple.") else {
                 return TrashResult(success: false, trashedCount: 0, skippedProtectedCount: 1, bundleFolderPath: nil, error: "Package is protected")
             }
             let urls = package.receiptStoragePaths.map { URL(fileURLWithPath: $0) }
             if !urls.isEmpty {
-                return TrashManager.shared.moveToTrash(urls: urls, bundleName: "PKG-\(package.displayName)", forcePrivileged: true)
+                return TrashManager.shared.moveToTrash(
+                    urls: urls,
+                    bundleName: "PKG-\(package.displayName)",
+                    forcePrivileged: true,
+                    allowThirdPartyPkgReceipts: true
+                )
             }
-            // Fallback to pkgutil --forget
+            guard !package.packageId.isEmpty, !package.packageId.hasPrefix("-") else {
+                return TrashResult(success: false, trashedCount: 0, skippedProtectedCount: 1, bundleFolderPath: nil, error: "Invalid package identifier")
+            }
+            // Fallback to /usr/sbin/pkgutil --forget
             let res = SudoRunner.shared.runPrivilegedShell(
                 "/usr/sbin/pkgutil --forget \(shellQuote(package.packageId))",
                 reason: "Administrator privileges required to forget package \(package.packageId)."
@@ -120,21 +218,78 @@ public enum PKGManager {
         }.value
     }
 
-    /// Moves selected existing BOM files + receipt files to Trash.
+    /// Moves selected existing BOM files (excluding any files still claimed by another installed `.pkg` receipt)
+    /// plus this package's receipt files to Trash using batched privileged moves.
     public static func uninstallPackage(_ package: PKGInfo, selectedFiles: [String]) async -> TrashResult {
-        await Task.detached(priority: .userInitiated) {
-            guard !package.isProtected else {
-                return TrashResult(success: false, trashedCount: 0, skippedProtectedCount: 1, bundleFolderPath: nil, error: "Package is protected")
-            }
+        guard !package.isProtected, !package.packageId.lowercased().hasPrefix("com.apple.") else {
+            return TrashResult(success: false, trashedCount: 0, skippedProtectedCount: 1, bundleFolderPath: nil, error: "Package is protected")
+        }
+
+        let sharedIndex = await buildSharedBOMIndex(excludingPackageId: package.packageId)
+        let (unsharedFiles, skippedSharedCount) = filterUnsharedFiles(
+            selectedFiles,
+            excludingPackageId: package.packageId,
+            sharedBOMIndex: sharedIndex
+        )
+
+        return await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            var urls = selectedFiles
-                .filter { fm.fileExists(atPath: $0) }
+            var urls = unsharedFiles
+                .filter { fm.fileExists(atPath: $0) || isSymlinkAtPath($0) }
                 .map { URL(fileURLWithPath: $0) }
-            for receipt in package.receiptStoragePaths where fm.fileExists(atPath: receipt) {
+            for receipt in package.receiptStoragePaths where fm.fileExists(atPath: receipt) || isSymlinkAtPath(receipt) {
                 urls.append(URL(fileURLWithPath: receipt))
             }
-            return TrashManager.shared.moveToTrash(urls: urls, bundleName: "PKG-\(package.displayName)", forcePrivileged: true)
+            let result = TrashManager.shared.moveToTrash(
+                urls: urls,
+                bundleName: "PKG-\(package.displayName)",
+                forcePrivileged: true,
+                allowThirdPartyPkgReceipts: true
+            )
+            if skippedSharedCount == 0 {
+                return result
+            }
+            return TrashResult(
+                success: result.success,
+                trashedCount: result.trashedCount,
+                skippedProtectedCount: result.skippedProtectedCount + skippedSharedCount,
+                bundleFolderPath: result.bundleFolderPath,
+                error: result.error
+            )
         }.value
+    }
+
+    // MARK: - Internal BOM Reader
+
+    private static func readBOMFilesSync(
+        packageId: String,
+        installLocation: String,
+        bomPath: String?
+    ) -> [String] {
+        // Prefer /usr/bin/lsbom directly on the .bom receipt (fast and returns files only via `-f`)
+        if let bomPath, FileManager.default.fileExists(atPath: bomPath) {
+            let res = ProcessRunner.runSync(executable: "/usr/bin/lsbom", arguments: ["-f", "-s", bomPath])
+            if res.succeeded {
+                return parseBOMListing(res.stdout, installPrefix: installLocation)
+            }
+        }
+
+        guard !packageId.isEmpty, !packageId.hasPrefix("-") else {
+            return []
+        }
+
+        // Fallback: /usr/sbin/pkgutil --only-files --files (never return shared directories!)
+        let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--only-files", "--files", packageId])
+        guard res.succeeded else { return [] }
+        return parseBOMListing(res.stdout, installPrefix: installLocation)
+    }
+
+    /// Loads ALL installed receipts (including `com.apple.*`) for shared BOM ownership indexing.
+    private static func loadAllReceiptEntries(volume: String) -> [ReceiptEntry] {
+        if packageKitLoaded, let pkEntries = loadAllReceiptEntriesViaPackageKit(volume: volume), !pkEntries.isEmpty {
+            return pkEntries
+        }
+        return loadAllReceiptEntriesViaPkgutil()
     }
 
     // MARK: - Dynamic PackageKit Bridge (ARC-safe @objc optional dispatch)
@@ -154,6 +309,59 @@ public enum PKGManager {
     @objc private protocol PKBOMAPI {
         @objc optional func totalSize() -> UInt64
         @objc optional func fileCount() -> UInt64
+    }
+
+    private static func loadAllReceiptEntriesViaPackageKit(volume: String) -> [ReceiptEntry]? {
+        autoreleasepool {
+            guard let receiptClass: AnyClass = NSClassFromString("PKReceipt"),
+                  let receipts = receiptClass.receiptsOnVolumeAtPath?(volume) else {
+                return nil
+            }
+
+            var entries: [ReceiptEntry] = []
+            entries.reserveCapacity(receipts.count)
+
+            for receipt in receipts {
+                guard let pkgId = receipt.packageIdentifier?(), !pkgId.isEmpty else { continue }
+                let installLoc = receipt.installPrefixPath?() ?? "/"
+                let storagePaths = receipt.receiptStoragePaths?() ?? []
+                let bomPath = storagePaths.first(where: { $0.hasSuffix(".bom") })
+                entries.append(ReceiptEntry(
+                    packageId: pkgId,
+                    installLocation: installLoc,
+                    bomPath: bomPath
+                ))
+            }
+            return entries
+        }
+    }
+
+    private static func loadAllReceiptEntriesViaPkgutil() -> [ReceiptEntry] {
+        let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--pkgs"])
+        guard res.succeeded else { return [] }
+        let fm = FileManager.default
+        let ids = res.stdout
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var entries: [ReceiptEntry] = []
+        entries.reserveCapacity(ids.count)
+        for id in ids {
+            let plistPath = "/private/var/db/receipts/\(id).plist"
+            var location = "/"
+            if let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+               let loc = dict["InstallPrefixPath"] as? String {
+                location = loc
+            }
+            let candidates = [
+                "/private/var/db/receipts/\(id).bom",
+                "/System/Library/Receipts/\(id).bom"
+            ]
+            let bomPath = candidates.first { fm.fileExists(atPath: $0) }
+            entries.append(ReceiptEntry(packageId: id, installLocation: location, bomPath: bomPath))
+        }
+        return entries
     }
 
     private static func loadViaPackageKit(volume: String) -> [PKGInfo]? {
@@ -219,8 +427,8 @@ public enum PKGManager {
 
         var pkgs: [PKGInfo] = []
         for id in ids {
-            let plistPath = "/var/db/receipts/\(id).plist"
-            let bomPath = "/var/db/receipts/\(id).bom"
+            let plistPath = "/private/var/db/receipts/\(id).plist"
+            let bomPath = "/private/var/db/receipts/\(id).bom"
             var version = ""
             var location = "/"
             var installDate: Date? = nil

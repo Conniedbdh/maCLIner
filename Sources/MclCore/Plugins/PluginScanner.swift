@@ -92,11 +92,22 @@ public enum PluginScanner {
         }
     }
 
+    public static let audioPluginExtensions: Set<String> = [
+        "component", "vst", "vst3", "dpm", "aaxplugin", "bundle", "lv2", "clap"
+    ]
+
+    /// Checks whether `url` matches the allowed plugin extension rules for `category`.
+    public static func matchesCategoryExtension(_ url: URL, category: String) -> Bool {
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        return shouldIncludeFile(name: url.lastPathComponent, isDirectory: isDir, category: category)
+    }
+
     public static func shouldIncludeFile(name: String, isDirectory: Bool, category: String) -> Bool {
         let lower = name.lowercased()
         switch category {
         case "Audio":
-            return true
+            let ext = (name as NSString).pathExtension.lowercased()
+            return audioPluginExtensions.contains(ext)
         case "PreferencePanes":
             return lower.hasSuffix(".prefpane")
         case "QuickLook":

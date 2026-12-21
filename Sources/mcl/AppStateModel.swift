@@ -110,6 +110,10 @@ final class AppStateModel {
     var activeInput: InlineInputPurpose? = nil
     var inputDraft: String = ""
 
+    // Fast list filter (`/`)
+    var filterQuery: String = ""
+    var isSearchInputActive: Bool = false
+
     // Modals
     var showHelp: Bool = false
     var showSettings: Bool = false
@@ -215,8 +219,58 @@ final class AppStateModel {
         }
     }
 
+    var isFilterSupportedInCurrentView: Bool {
+        switch activeTab {
+        case .apps:
+            return activeAppDetail == nil
+        case .homebrew:
+            return brewInstalled && brewSubTab == .installed && activeBrewDetail == nil
+        case .pkgs:
+            return activePkgDetail == nil
+        case .orphaned:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Maps screen row positions (`0..<filteredIndices.count`) to real indices in the active source array.
+    var filteredIndices: [Int] {
+        switch activeTab {
+        case .apps where activeAppDetail == nil:
+            return filterRowIndices(in: apps, query: filterQuery) { app in
+                [app.appName, app.bundleIdentifier, app.path.lastPathComponent]
+            }
+        case .homebrew where brewSubTab == .installed:
+            return filterRowIndices(in: brewPackages, query: filterQuery) { pkg in
+                [pkg.name, pkg.description, pkg.tap]
+            }
+        case .pkgs where activePkgDetail == nil:
+            return filterRowIndices(in: pkgs, query: filterQuery) { pkg in
+                [pkg.displayName, pkg.packageId]
+            }
+        case .orphaned:
+            return filterRowIndices(in: orphans, query: filterQuery) { item in
+                [item.name, item.url.path]
+            }
+        default:
+            return []
+        }
+    }
+
+    func resolvedSourceIndex(forScreenRow row: Int) -> Int? {
+        let indices = filteredIndices
+        guard indices.indices.contains(row) else { return nil }
+        return indices[row]
+    }
+
+    func resetFilter() {
+        filterQuery = ""
+        isSearchInputActive = false
+    }
+
     func setStatus(_ text: String, isError: Bool = false) {
-        statusMessage = text
+        statusMessage = sanitizeDisplayName(text)
         statusIsError = isError
     }
 

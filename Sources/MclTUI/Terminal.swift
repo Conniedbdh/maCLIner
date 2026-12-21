@@ -101,7 +101,8 @@ public final class Terminal: SudoTTYDelegate, @unchecked Sendable {
         }
 
         var raw = gOriginalTermios
-        // Disable canonical mode, echo, extended input processing; keep ISIG off so we handle Ctrl+C cleanly
+        // Enter raw mode: disable canonical mode, echo, extended input processing, and terminal signals (ISIG)
+        // so raw mode and the alternate screen stay intact until exiting via `q` or SIGTERM.
         raw.c_iflag &= ~tcflag_t(BRKINT | ICRNL | INPCK | ISTRIP | IXON)
         raw.c_oflag |= tcflag_t(OPOST)
         raw.c_cflag |= tcflag_t(CS8)

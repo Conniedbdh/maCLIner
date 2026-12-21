@@ -29,10 +29,17 @@ public final class SudoRunner: @unchecked Sendable {
         }
     }
 
+    private static var safeSystemEnvironment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        return env
+    }
+
     public func hasCachedTicket() -> Bool {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         task.arguments = ["-n", "true"]
+        task.environment = Self.safeSystemEnvironment
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
@@ -91,6 +98,7 @@ public final class SudoRunner: @unchecked Sendable {
             task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
             task.arguments = ["-n", "/bin/sh", "-c", command]
         }
+        task.environment = Self.safeSystemEnvironment
 
         let pipe = Pipe()
         task.standardInput = FileHandle.nullDevice

@@ -96,12 +96,27 @@ public final class OrphanScanner: Sendable {
         "preferences", "support", "application", "savedstate", "default", "store"
     ]
 
+    private static let companySuffixWords: Set<String> = [
+        "studio", "studios", "game", "games", "interactive", "entertainment",
+        "software", "digital", "works", "labs", "lab", "inc", "llc", "ltd",
+        "corp", "corporation", "co", "company", "team", "productions", "publishing"
+    ]
+
     private struct CachedAppId: Sendable {
+        let rawBundleId: String
         let formattedBundleId: String
         let formattedAppName: String
         let formattedPathName: String
         let formattedTeamId: String?
         let formattedEntitlements: [String]
+    }
+
+    private struct CachedSteamGame: Sendable {
+        let rawBundleIds: [String]
+        let formattedBundleIds: [String]
+        let formattedNames: [String]
+        let formattedCompanies: [String]
+        let companyVendorTokens: [String]
     }
 
     private struct InstalledCLIIndex: Sendable {
@@ -112,6 +127,7 @@ public final class OrphanScanner: Sendable {
     private let sensitivity: SearchSensitivityLevel
     private let locations: Locations
     private let cachedApps: [CachedAppId]
+    private let cachedSteamGames: [CachedSteamGame]
     private let systemNames: Set<String>
     private let cliIndex: InstalledCLIIndex
     private let hasGoogleInstalled: Bool
@@ -120,24 +136,70 @@ public final class OrphanScanner: Sendable {
     public init(
         installedApps: [AppInfo],
         locations: Locations = Locations(),
-        sensitivity: SearchSensitivityLevel? = nil
+        sensitivity: SearchSensitivityLevel? = nil,
+        utilitiesApps: [AppInfo]? = nil,
+        steamGames: [SteamGameInfo]? = nil,
+        mdfindAppPaths: [String]? = nil
     ) {
         self.sensitivity = sensitivity ?? ConfigStore.shared.current.searchSensitivity
         self.locations = locations
         self.conditions = SearchConditions.appConditions()
-        self.cachedApps = installedApps.map { app in
-            CachedAppId(
-                formattedBundleId: app.bundleIdentifier.pearFormat(),
+
+        let referenceUtilities = utilitiesApps ?? AppScanner.scanReferenceApps()
+        let discoveredMDfindPaths = mdfindAppPaths ?? AppScanner.discoverMDfindAppPaths()
+
+        var seenAppPaths = Set<String>()
+        for app in installedApps {
+            seenAppPaths.insert(app.path.standardizedFileURL.path.lowercased())
+        }
+        for app in referenceUtilities {
+            seenAppPaths.insert(app.path.standardizedFileURL.path.lowercased())
+        }
+
+        var mdfindApps: [AppInfo] = []
+        for rawPath in discoveredMDfindPaths {
+            let url = URL(fileURLWithPath: rawPath).standardizedFileURL
+            let lowerPath = url.path.lowercased()
+            if lowerPath.hasPrefix("/system/") { continue }
+            guard seenAppPaths.insert(lowerPath).inserted else { continue }
+            if let refApp = AppScanner.inspectReferenceApp(at: url) {
+                mdfindApps.append(refApp)
+            }
+        }
+
+        let mdfindPathSet = Set(mdfindApps.map { $0.path.standardizedFileURL.path.lowercased() })
+        let allKnownApps = installedApps + referenceUtilities + mdfindApps
+
+        self.cachedApps = allKnownApps.map { app in
+            let rawBundle = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var rawEntitlements = app.entitlements
+            let appPathLower = app.path.standardizedFileURL.path.lowercased()
+            if !mdfindPathSet.contains(appPathLower) {
+                let embeddedIds = AppScanner.extractEmbeddedBundleIdentifiers(in: app.path)
+                if !embeddedIds.isEmpty {
+                    rawEntitlements.append(contentsOf: embeddedIds)
+                }
+            }
+            var seenEnts = Set<String>()
+            let formattedEnts = rawEntitlements.compactMap { raw -> String? in
+                let f = raw.pearFormat()
+                guard !f.isEmpty, seenEnts.insert(f).inserted else { return nil }
+                return f
+            }
+            return CachedAppId(
+                rawBundleId: rawBundle,
+                formattedBundleId: rawBundle.isEmpty ? "" : rawBundle.pearFormat(),
                 formattedAppName: app.appName.pearFormat(),
                 formattedPathName: app.path.deletingPathExtension().lastPathComponent.pearFormat(),
                 formattedTeamId: app.teamIdentifier?.pearFormat(),
-                formattedEntitlements: app.entitlements.compactMap {
-                    let f = $0.pearFormat()
-                    return f.isEmpty ? nil : f
-                }
+                formattedEntitlements: formattedEnts
             )
         }
-        self.hasGoogleInstalled = installedApps.contains { $0.bundleIdentifier.lowercased().contains("com.google.") }
+
+        let resolvedSteamGames = steamGames ?? SteamLibraryScanner.discoverInstalledGames()
+        self.cachedSteamGames = resolvedSteamGames.map { Self.buildCachedSteamGame($0) }
+
+        self.hasGoogleInstalled = allKnownApps.contains { $0.bundleIdentifier.lowercased().contains("com.google.") }
             || FileManager.default.fileExists(atPath: "\(homePath)/Library/Application Support/Google")
         self.systemNames = Self.buildSystemNames()
         self.cliIndex = Self.buildCLIIndex()
@@ -187,6 +249,10 @@ public final class OrphanScanner: Sendable {
             return true
         }
         if SelfProtection.shared.isProtectedPath(url.path) { return true }
+        if AppPathsFetcher.isProtectedCLIDotdirPath(url.path)
+            || AppPathsFetcher.protectedCLIDotdirs.contains(name.lowercased()) {
+            return true
+        }
         if isSwiftDataDefaultStore(name: name, url: url) { return true }
 
         // Resolve UUID-named macOS Containers via `.com.apple.containermanagerd.metadata.plist`
@@ -212,7 +278,8 @@ public final class OrphanScanner: Sendable {
         let normName = effectiveName.pearFormat()
         if SearchConditions.skipReverse.contains(where: { normName.contains($0) })
             || isRelatedToInstalledApp(name: effectiveName, url: url)
-            || isExcludedByConditions(normalizedPath: normPath, normalizedName: normName)
+            || isRelatedToInstalledSteamGame(name: effectiveName, url: url)
+            || isExcludedByConditions(url: url, normalizedName: normName)
             || isRelatedToInstalledCLIOrBrew(name: effectiveName) {
             return true
         }
@@ -334,13 +401,167 @@ public final class OrphanScanner: Sendable {
         return false
     }
 
-    private func isExcludedByConditions(normalizedPath: String, normalizedName: String) -> Bool {
+    private func isRelatedToInstalledSteamGame(name: String, url: URL) -> Bool {
+        guard !cachedSteamGames.isEmpty else { return false }
+        let stem = itemStem(for: name)
+        let fStem = stem.pearFormat()
+        let normName = name.pearFormat()
+        let dotParts = stem.split(separator: ".").map(String.init)
+        var tokens = Set(itemTokens(for: stem))
+        tokens.formUnion(AppPathsFetcher.extractBoundaryTokens(from: name))
+
+        let isUnityItem = stem.hasPrefix("unity.")
+        let unityRestFmt = isUnityItem ? String(stem.dropFirst(6)).pearFormat() : ""
+        let unityCompanyFmt = (isUnityItem && dotParts.count >= 2) ? dotParts[1].pearFormat() : ""
+
+        func matchesGameIdent(_ ident: String) -> Bool {
+            guard !ident.isEmpty else { return false }
+            guard !Self.genericTokens.contains(ident),
+                  !AppPathsFetcher.genericNameStopwords.contains(ident),
+                  !AppPathsFetcher.sharedMultiAppVendors.contains(ident) else {
+                return false
+            }
+            if ident.count >= 5 {
+                return fStem.contains(ident) || normName.contains(ident)
+                    || (isUnityItem && unityRestFmt.contains(ident))
+            }
+            if ident.count >= 3 {
+                return fStem == ident || tokens.contains(ident)
+                    || (isUnityItem && unityRestFmt == ident)
+            }
+            return false
+        }
+
+        for game in cachedSteamGames {
+            // 1. Exact or prefix bundle identifier match (e.g. unity.Ludeon Studios.RimWorld, com.ludeon.rimworld)
+            for rawBid in game.rawBundleIds where rawBid.count >= 5 {
+                if stem == rawBid || stem.hasPrefix(rawBid + ".") || stem.hasPrefix(rawBid + "-") {
+                    return true
+                }
+            }
+            for fBid in game.formattedBundleIds where fBid.count >= 5 {
+                if fStem == fBid || fStem.contains(fBid) || normName.contains(fBid) {
+                    return true
+                }
+            }
+
+            // 2. Game name / installdir / bundleName / executable / Unity product title match
+            for gameName in game.formattedNames where matchesGameIdent(gameName) {
+                return true
+            }
+
+            // 3. Developer / studio company match (e.g. "Ludeon Studios", "unity.Ludeon Studios.*")
+            for company in game.formattedCompanies {
+                if company.count >= 5 {
+                    if fStem == company || fStem.contains(company) || normName.contains(company) {
+                        return true
+                    }
+                    if isUnityItem && !unityCompanyFmt.isEmpty
+                        && (unityCompanyFmt == company || unityCompanyFmt.contains(company)) {
+                        return true
+                    }
+                } else if company.count >= 4 {
+                    if fStem == company || tokens.contains(company) {
+                        return true
+                    }
+                }
+            }
+
+            // 4. Reverse-DNS / Unity vendor token match (e.g. "ludeon" -> com.ludeon.*, unity.ludeon.*)
+            for vendorToken in game.companyVendorTokens where vendorToken.count >= 4 {
+                if fStem == vendorToken {
+                    return true
+                }
+                if dotParts.count >= 2 && dotParts[1].pearFormat() == vendorToken {
+                    return true
+                }
+                if isUnityItem && !unityCompanyFmt.isEmpty && unityCompanyFmt.contains(vendorToken) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func buildCachedSteamGame(_ game: SteamGameInfo) -> CachedSteamGame {
+        let rawBundleIds = game.bundleIdentifiers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let formattedBundleIds = rawBundleIds.map { $0.pearFormat() }.filter { !$0.isEmpty }
+
+        let productNames = SteamLibraryScanner.extractProductNames(
+            fromBundleIds: game.bundleIdentifiers,
+            names: [game.name, game.installDir] + game.bundleNames
+        )
+        let rawNames = [game.name, game.installDir] + game.bundleNames + game.executableNames + productNames
+        var seenNames = Set<String>()
+        var formattedNames: [String] = []
+        for raw in rawNames {
+            let fmt = raw.pearFormat()
+            guard fmt.count >= 3,
+                  !genericTokens.contains(fmt),
+                  !AppPathsFetcher.genericNameStopwords.contains(fmt),
+                  !AppPathsFetcher.sharedMultiAppVendors.contains(fmt) else {
+                continue
+            }
+            if seenNames.insert(fmt).inserted {
+                formattedNames.append(fmt)
+            }
+        }
+
+        let extractedCompanies = SteamLibraryScanner.extractCompanies(
+            fromBundleIds: game.bundleIdentifiers,
+            names: [game.name, game.installDir] + game.bundleNames
+        )
+        let allCompanies = game.companies + extractedCompanies
+        var seenCompanies = Set<String>()
+        var formattedCompanies: [String] = []
+        var seenVendorTokens = Set<String>()
+        var companyVendorTokens: [String] = []
+
+        for company in allCompanies {
+            let fmt = company.pearFormat()
+            if fmt.count >= 4,
+               !genericTokens.contains(fmt),
+               !AppPathsFetcher.genericNameStopwords.contains(fmt),
+               !AppPathsFetcher.sharedMultiAppVendors.contains(fmt),
+               seenCompanies.insert(fmt).inserted {
+                formattedCompanies.append(fmt)
+            }
+
+            let words = company.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            let coreWords = words.filter { !companySuffixWords.contains($0) }
+            let base = coreWords.joined().pearFormat()
+            if base.count >= 4,
+               !genericTokens.contains(base),
+               !AppPathsFetcher.genericNameStopwords.contains(base),
+               !AppPathsFetcher.sharedMultiAppVendors.contains(base),
+               seenVendorTokens.insert(base).inserted {
+                companyVendorTokens.append(base)
+            }
+        }
+
+        return CachedSteamGame(
+            rawBundleIds: rawBundleIds,
+            formattedBundleIds: formattedBundleIds,
+            formattedNames: formattedNames,
+            formattedCompanies: formattedCompanies,
+            companyVendorTokens: companyVendorTokens
+        )
+    }
+
+    private func isExcludedByConditions(url: URL, normalizedName: String) -> Bool {
+        let stdPath = url.standardizedFileURL.path
         for cond in conditions {
-            guard cachedApps.contains(where: { $0.formattedBundleId == cond.bundleId || $0.formattedBundleId.contains(cond.bundleId) }) else {
+            guard cachedApps.contains(where: {
+                cond.matches(bundleIdentifier: $0.rawBundleId, formattedBundleId: $0.formattedBundleId)
+            }) else {
                 continue
             }
             if cond.include.contains(where: { normalizedName.contains($0) }) { return true }
-            if cond.includeForce.contains(where: { normalizedPath.contains($0.path.pearFormat()) }) { return true }
+            if cond.includeForcePaths.contains(where: { stdPath == $0 || stdPath.hasPrefix($0 + "/") }) { return true }
         }
         return false
     }

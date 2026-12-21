@@ -7,25 +7,42 @@ public struct SelfProtection: Sendable {
 
     public let rawExecutablePath: String
     public let resolvedExecutablePath: String
+    public let configDirectoryPath: String
     public let protectedPaths: Set<String>
     public let protectedBrewNames: Set<String>
     public let detectedBrewFormula: String?
+
+    /// Precomputed lowercased firmlink-expanded variants of all `protectedPaths` for fast APFS-safe matching.
+    private let protectedVariantsLower: Set<String>
 
     public init(
         executablePathOverride: String? = nil,
         configDirectoryPath: String = "\(homePath)/.config/mcl"
     ) {
         let rawPath = executablePathOverride ?? Self.currentExecutablePath()
-        let standardizedRaw = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-        let resolvedPath = URL(fileURLWithPath: standardizedRaw).resolvingSymlinksInPath().standardizedFileURL.path
+        let standardizedRaw = normalizeAbsolutePath(expandTilde(rawPath))
+            ?? URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let resolvedPath = resolvePathIncludingDanglingSymlink(standardizedRaw)
+
+        let standardizedConfig = normalizeAbsolutePath(expandTilde(configDirectoryPath))
+            ?? URL(fileURLWithPath: expandTilde(configDirectoryPath)).standardizedFileURL.path
+        let resolvedConfig = resolvePathIncludingDanglingSymlink(standardizedConfig)
+
+        let localBin = normalizeAbsolutePath("\(homePath)/.local/bin")
+            ?? "\(homePath)/.local/bin"
+        let resolvedLocalBin = resolvePathIncludingDanglingSymlink(localBin)
 
         self.rawExecutablePath = standardizedRaw
         self.resolvedExecutablePath = resolvedPath
+        self.configDirectoryPath = standardizedConfig
 
         var paths: Set<String> = [
             standardizedRaw,
             resolvedPath,
-            URL(fileURLWithPath: configDirectoryPath).standardizedFileURL.path
+            standardizedConfig,
+            resolvedConfig,
+            localBin,
+            resolvedLocalBin
         ]
 
         // Detect if installed in a Homebrew Cellar path, e.g. /opt/homebrew/Cellar/mcl/1.0/bin/mcl
@@ -47,18 +64,25 @@ public struct SelfProtection: Sendable {
 
         // Also check common symlink locations
         for candidate in ["/usr/local/bin/mcl", "/opt/homebrew/bin/mcl", "\(homePath)/.local/bin/mcl"] {
-            let candURL = URL(fileURLWithPath: candidate)
-            if FileManager.default.fileExists(atPath: candidate) {
-                let target = candURL.resolvingSymlinksInPath().standardizedFileURL.path
-                if target == resolvedPath {
+            if isSymlinkAtPath(candidate) || FileManager.default.fileExists(atPath: candidate) {
+                let target = resolvePathIncludingDanglingSymlink(candidate)
+                if target.lowercased() == resolvedPath.lowercased() {
                     paths.insert(candidate)
                 }
+            }
+        }
+
+        var variants = Set<String>()
+        for p in paths {
+            for v in macOSPathVariantsLowercased(p) {
+                variants.insert(v)
             }
         }
 
         self.detectedBrewFormula = formula
         self.protectedBrewNames = brewNames
         self.protectedPaths = paths
+        self.protectedVariantsLower = variants
     }
 
     public static func currentExecutablePath() -> String {
@@ -76,31 +100,56 @@ public struct SelfProtection: Sendable {
         return CommandLine.arguments.first ?? "/usr/local/bin/mcl"
     }
 
-    /// Returns true if deleting `path` would delete or compromise `mcl` itself or its config.
-    public func isProtectedPath(_ path: String) -> Bool {
-        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
-        let resolved = URL(fileURLWithPath: normalized).resolvingSymlinksInPath().standardizedFileURL.path
+    /// Returns true if `path` is a strict ancestor directory that contains any self-protected path
+    /// (including `configDirectoryPath`, `~/.local/bin`, executable, or Cellar formula).
+    public func containsProtectedPath(_ path: String) -> Bool {
+        guard let lexical = normalizeAbsolutePath(path) else {
+            return true
+        }
+        let resolved = resolvePathIncludingDanglingSymlink(lexical)
+        let candidateVariants = Set(macOSPathVariantsLowercased(lexical) + macOSPathVariantsLowercased(resolved))
 
-        for protected in protectedPaths {
-            if normalized == protected || resolved == protected {
+        for candidate in candidateVariants {
+            if candidate == "/" {
                 return true
             }
-            // If `path` is a parent directory containing our executable (e.g. Cellar/mcl/1.0.0)
-            let prefix = normalized.hasSuffix("/") ? normalized : normalized + "/"
-            if protected.hasPrefix(prefix) && protected != normalized {
-                // Only flag direct parent package/config dirs, not broad dirs like "/" or "/usr/local/bin"
-                // Broad dirs are separately blocked by TrashManager.criticalSystemPaths.
-                if protected == URL(fileURLWithPath: "\(homePath)/.config/mcl").standardizedFileURL.path {
-                    return true
-                }
-                if let formula = detectedBrewFormula, normalized.contains("/Cellar/\(formula)") {
+            let prefix = candidate + "/"
+            for protected in protectedVariantsLower {
+                if protected.hasPrefix(prefix) {
                     return true
                 }
             }
-            // If `path` is inside our protected Cellar dir or config dir
-            let protectedPrefix = protected.hasSuffix("/") ? protected : protected + "/"
-            if normalized.hasPrefix(protectedPrefix) || resolved.hasPrefix(protectedPrefix) {
+        }
+        return false
+    }
+
+    /// Returns true if deleting `path` would delete or compromise `mcl` itself, its config directory, or `~/.local/bin`.
+    public func isProtectedPath(_ path: String) -> Bool {
+        guard let lexical = normalizeAbsolutePath(path) else {
+            return true
+        }
+        let resolved = resolvePathIncludingDanglingSymlink(lexical)
+        let candidateVariants = Set(macOSPathVariantsLowercased(lexical) + macOSPathVariantsLowercased(resolved))
+
+        for candidate in candidateVariants {
+            if candidate == "/" {
                 return true
+            }
+            let candidatePrefix = candidate + "/"
+            for protected in protectedVariantsLower {
+                // Exact match
+                if candidate == protected {
+                    return true
+                }
+                // `path` is inside a protected path (e.g., config file inside configDirectoryPath, binary inside ~/.local/bin, file inside Cellar formula)
+                let protectedPrefix = protected == "/" ? "/" : protected + "/"
+                if candidate.hasPrefix(protectedPrefix) {
+                    return true
+                }
+                // `path` is an ancestor directory containing a protected path (e.g., ~/.config, ~/.local, Cellar/mcl/1.0, config parent)
+                if protected.hasPrefix(candidatePrefix) {
+                    return true
+                }
             }
         }
         return false

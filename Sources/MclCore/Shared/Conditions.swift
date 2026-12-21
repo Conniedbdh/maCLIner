@@ -2,29 +2,59 @@ import Foundation
 
 public struct AppCondition: Sendable {
     public let bundleId: String
+    public let rawBundleId: String
+    public let bundleIdPrefixes: [String]
     public let include: [String]
     public let exclude: [String]
     public let includeForce: [URL]
     public let excludeForce: [URL]
+    /// Expanded standardized paths regardless of current disk existence (used for sibling/orphan matching & tests).
+    public let includeForcePaths: [String]
+    public let excludeForcePaths: [String]
 
     public init(
-        bundleId: String,
+        bundleId: String = "",
+        bundleIdPrefixes: [String] = [],
         include: [String],
         exclude: [String],
         includeForce: [String] = [],
         excludeForce: [String] = []
     ) {
-        self.bundleId = bundleId.pearFormat()
-        self.include = include.map { $0.pearFormat() }
-        self.exclude = exclude.map { $0.pearFormat() }
-        self.includeForce = includeForce.compactMap { path in
-            let expanded = expandTilde(path)
-            return FileManager.default.fileExists(atPath: expanded) ? URL(fileURLWithPath: expanded) : nil
+        let trimmedId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.rawBundleId = trimmedId.lowercased()
+        self.bundleId = trimmedId.isEmpty ? "" : trimmedId.pearFormat()
+        self.bundleIdPrefixes = bundleIdPrefixes
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        self.include = include.map { $0.pearFormat() }.filter { !$0.isEmpty }
+        self.exclude = exclude.map { $0.pearFormat() }.filter { !$0.isEmpty }
+
+        let expandedInclude = includeForce.map { URL(fileURLWithPath: expandTilde($0)).standardizedFileURL.path }
+        let expandedExclude = excludeForce.map { URL(fileURLWithPath: expandTilde($0)).standardizedFileURL.path }
+        self.includeForcePaths = expandedInclude
+        self.excludeForcePaths = expandedExclude
+
+        self.includeForce = expandedInclude.compactMap { path in
+            FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
         }
-        self.excludeForce = excludeForce.compactMap { path in
-            let expanded = expandTilde(path)
-            return FileManager.default.fileExists(atPath: expanded) ? URL(fileURLWithPath: expanded) : nil
+        self.excludeForce = expandedExclude.compactMap { path in
+            FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
         }
+    }
+
+    /// Strict exact bundle identifier match (`==`), plus explicit prefix matching ONLY via `bundleIdPrefixes`.
+    public func matches(bundleIdentifier rawId: String, formattedBundleId: String? = nil) -> Bool {
+        let lowerRaw = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let formatted = formattedBundleId ?? (lowerRaw.isEmpty ? "" : lowerRaw.pearFormat())
+        if !bundleId.isEmpty && !formatted.isEmpty && formatted == bundleId {
+            return true
+        }
+        if !lowerRaw.isEmpty {
+            for prefix in bundleIdPrefixes where lowerRaw.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -40,7 +70,7 @@ public enum SearchConditions {
         return [
             AppCondition(
                 bundleId: "com.apple.dt.xcode",
-                include: ["com.apple.dt", "xcode", "simulator"],
+                include: ["com.apple.dt", "xcode", "coresimulator", "iphonesimulator"],
                 exclude: ["com.robotsandpencils.xcodesapp", "com.xcodesorg.xcodesapp", "com.oneminutegames.xcodecleaner", "io.hyperapp.xcodecleaner", "available-xcodes", "xcodes", "cleaner for xcode"],
                 includeForce: ["\(h)/Library/Containers/com.apple.iphonesimulator.ShareExtension"]
             ),
@@ -59,25 +89,30 @@ public enum SearchConditions {
                 include: [],
                 exclude: ["com.robotsandpencils.xcodesapp", "com.oneminutegames.xcodecleaner", "com.apple.dt.xcode", "xcodes.json"]
             ),
-            AppCondition(bundleId: "us.zoom.xos", include: ["zoom"], exclude: []),
-            AppCondition(bundleId: "com.brave.browser", include: ["brave"], exclude: []),
-            AppCondition(bundleId: "com.okta.mobile", include: ["okta"], exclude: []),
-            AppCondition(bundleId: "com.google.chrome", include: ["chrome"], exclude: ["iterm", "chromefeaturestate", "monochrome"]),
+            AppCondition(bundleId: "us.zoom.xos", include: ["us.zoom", "zoom.us", "zoomus"], exclude: []),
+            AppCondition(bundleId: "com.brave.browser", include: ["bravebrowser"], exclude: ["bravebrowserbeta", "bravebrowsernightly"]),
+            AppCondition(bundleId: "com.okta.mobile", include: ["oktamobile", "comokta"], exclude: []),
+            AppCondition(
+                bundleId: "com.google.chrome",
+                include: ["googlechrome", "comgooglechrome"],
+                exclude: ["iterm", "chromefeaturestate", "monochrome", "chromecanary", "chromebeta", "chromedev", "chromium", "chromeremotedesktop"]
+            ),
             AppCondition(bundleId: "com.microsoft.edgemac", include: [], exclude: ["vscode", "rdc", "appcenter", "office", "oneauth"]),
             AppCondition(bundleId: "com.microsoft.teams2", include: [], exclude: ["office"]),
-            AppCondition(bundleId: "org.mozilla.firefox", include: ["firefox"], exclude: ["thunderbird", "firefoxnightly"]),
+            AppCondition(bundleId: "org.mozilla.firefox", include: ["firefox"], exclude: ["thunderbird", "firefoxnightly", "firefoxdeveloperedition", "firefoxbeta", "nightly"]),
             AppCondition(bundleId: "org.mozilla.thunderbird", include: [], exclude: ["firefox"]),
             AppCondition(bundleId: "org.mozilla.firefox.nightly", include: ["firefoxnightly"], exclude: ["thunderbird"]),
+            AppCondition(bundleId: "org.mozilla.nightly", include: ["firefoxnightly"], exclude: ["thunderbird"]),
             AppCondition(bundleId: "com.logi.optionsplus", include: ["logioptionsplus", "logipluginservice"], exclude: ["login", "logic"]),
             AppCondition(
                 bundleId: "com.microsoft.VSCode",
                 include: ["vscode"],
-                exclude: ["vscodeinsiders", "insiders"],
+                exclude: ["vscodeinsiders", "codeinsiders", "insiders"],
                 includeForce: ["\(h)/Library/Application Support/Code/"]
             ),
             AppCondition(
                 bundleId: "com.microsoft.VSCodeInsiders",
-                include: ["vscodeinsiders", "insiders"],
+                include: ["vscodeinsiders", "codeinsiders"],
                 exclude: [],
                 includeForce: ["\(h)/Library/Application Support/Code - Insiders/"]
             ),
@@ -85,8 +120,9 @@ public enum SearchConditions {
             AppCondition(bundleId: "eu.exelban.stats", include: [], exclude: ["video"]),
             AppCondition(bundleId: "me.mhaeuser.BatteryToolkit", include: ["memhaeuser"], exclude: []),
             AppCondition(
-                bundleId: "jetbrains",
-                include: ["jcef"],
+                bundleId: "",
+                bundleIdPrefixes: ["com.jetbrains."],
+                include: [],
                 exclude: [],
                 includeForce: [
                     "\(h)/Library/Application Support/JetBrains/",
@@ -103,7 +139,7 @@ public enum SearchConditions {
             AppCondition(bundleId: "com.now.gg.BlueStacks", include: ["bst_boost_interprocess"], exclude: []),
             AppCondition(bundleId: "com.electron.sdm", include: ["strongdm"], exclude: []),
             AppCondition(bundleId: "com.github.githubclient", include: ["comgithubelectron"], exclude: []),
-            AppCondition(bundleId: "com.native-instruments.nativeaccess", include: ["comnative", "nativeinstruments"], exclude: []),
+            AppCondition(bundleId: "com.native-instruments.nativeaccess", include: ["comnativeinstruments", "nativeinstruments", "nativeaccess"], exclude: []),
         ]
     }
 

@@ -200,8 +200,8 @@ public enum HomebrewService {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        async let formulaRes = runBrew(["search", "--formula", trimmed])
-        async let caskRes = runBrew(["search", "--cask", trimmed])
+        async let formulaRes = runBrew(["search", "--formula", "--", trimmed])
+        async let caskRes = runBrew(["search", "--cask", "--", trimmed])
         let (fRes, cRes) = await (formulaRes, caskRes)
 
         var results: [BrewPackage] = []
@@ -230,15 +230,40 @@ public enum HomebrewService {
         return results
     }
 
+    /// Returns true only when non-interactive Homebrew failure output indicates an actual
+    /// `sudo`/authentication prompt failure (avoiding false positives from package names or
+    /// descriptions containing "password", such as `1Password` or `KeePassXC`).
+    public static func requiresInteractiveSudo(output: String) -> Bool {
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+
+            if lower.hasPrefix("sudo:") || lower.hasPrefix("[sudo] password") {
+                return true
+            }
+            if lower.contains("sudo: a terminal is required")
+                || lower.contains("sudo: a password is required")
+                || lower.contains("sudo: no tty present")
+                || (lower.contains("sudo") && lower.contains("askpass"))
+            {
+                return true
+            }
+            if line == "Password:" || line.hasPrefix("Password:") || line.hasSuffix("Password:") {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func install(package: BrewPackage) async -> (success: Bool, message: String) {
-        let args = package.isCask ? ["install", "--cask", package.name] : ["install", package.name]
+        let args = package.isCask ? ["install", "--cask", "--", package.name] : ["install", "--", package.name]
         let res = await runBrew(args)
         if res.succeeded {
             return (true, "Installed \(package.name)")
         }
         // If cask requires sudo password, fall back to interactive TTY mode
-        let lower = res.combinedOutput.lowercased()
-        if package.isCask && (lower.contains("sudo") || lower.contains("password")), let brew = brewExecutablePath {
+        if package.isCask && requiresInteractiveSudo(output: res.combinedOutput), let brew = brewExecutablePath {
             let code = SudoRunner.shared.runInteractiveInTTY(executable: brew, arguments: args, environment: brewEnv)
             return (code == 0, code == 0 ? "Installed \(package.name)" : "Install failed (exit \(code))")
         }
@@ -255,13 +280,12 @@ public enum HomebrewService {
         var errors: [String] = []
         var removed = 0
         for pkg in safe {
-            let args = pkg.isCask ? ["uninstall", "--cask", pkg.name] : ["uninstall", pkg.name]
+            let args = pkg.isCask ? ["uninstall", "--cask", "--", pkg.name] : ["uninstall", "--", pkg.name]
             let res = await runBrew(args)
             if res.succeeded {
                 removed += 1
             } else {
-                let lower = res.combinedOutput.lowercased()
-                if pkg.isCask && (lower.contains("sudo") || lower.contains("password")), let brew = brewExecutablePath {
+                if pkg.isCask && requiresInteractiveSudo(output: res.combinedOutput), let brew = brewExecutablePath {
                     let code = SudoRunner.shared.runInteractiveInTTY(executable: brew, arguments: args, environment: brewEnv)
                     if code == 0 {
                         removed += 1
@@ -282,13 +306,12 @@ public enum HomebrewService {
     }
 
     public static func upgrade(package: BrewPackage) async -> (success: Bool, message: String) {
-        let args = package.isCask ? ["upgrade", "--cask", package.name] : ["upgrade", package.name]
+        let args = package.isCask ? ["upgrade", "--cask", "--", package.name] : ["upgrade", "--", package.name]
         let res = await runBrew(args)
         if res.succeeded {
             return (true, "Upgraded \(package.name)")
         }
-        let lower = res.combinedOutput.lowercased()
-        if package.isCask && (lower.contains("sudo") || lower.contains("password")), let brew = brewExecutablePath {
+        if package.isCask && requiresInteractiveSudo(output: res.combinedOutput), let brew = brewExecutablePath {
             let code = SudoRunner.shared.runInteractiveInTTY(executable: brew, arguments: args, environment: brewEnv)
             return (code == 0, code == 0 ? "Upgraded \(package.name)" : "Upgrade failed (exit \(code))")
         }
@@ -303,14 +326,14 @@ public enum HomebrewService {
     public static func togglePin(package: BrewPackage) async -> (success: Bool, message: String) {
         guard !package.isCask else { return (false, "Only formulae can be pinned") }
         let cmd = package.isPinned ? "unpin" : "pin"
-        let res = await runBrew([cmd, package.name])
+        let res = await runBrew([cmd, "--", package.name])
         return (res.succeeded, res.succeeded ? "\(cmd.capitalized)ned \(package.name)" : (firstMeaningfulLine(res.combinedOutput) ?? "Failed"))
     }
 
     /// Cleans up cask metadata after an app bundle is removed from the Apps tab.
     public static func cleanupCaskMetadata(caskName: String) async {
         guard isInstalled, !SelfProtection.shared.isProtectedBrewPackage(caskName) else { return }
-        _ = await runBrew(["uninstall", "--cask", "--force", caskName])
+        _ = await runBrew(["uninstall", "--cask", "--force", "--", caskName])
     }
 
     // MARK: - Taps
@@ -327,13 +350,15 @@ public enum HomebrewService {
     }
 
     public static func addTap(_ name: String) async -> (success: Bool, message: String) {
-        let res = await runBrew(["tap", name])
-        return (res.succeeded, res.succeeded ? "Added tap \(name)" : (firstMeaningfulLine(res.combinedOutput) ?? "Failed to add tap"))
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "Tap name cannot be empty") }
+        let res = await runBrew(["tap", "--", trimmed])
+        return (res.succeeded, res.succeeded ? "Added tap \(trimmed)" : (firstMeaningfulLine(res.combinedOutput) ?? "Failed to add tap"))
     }
 
     public static func removeTap(_ tap: BrewTap) async -> (success: Bool, message: String) {
         guard !tap.isSelfProtected else { return (false, "Protected tap [🔒 self]") }
-        let res = await runBrew(["untap", tap.name])
+        let res = await runBrew(["untap", "--", tap.name])
         return (res.succeeded, res.succeeded ? "Removed tap \(tap.name)" : (firstMeaningfulLine(res.combinedOutput) ?? "Failed to untap"))
     }
 

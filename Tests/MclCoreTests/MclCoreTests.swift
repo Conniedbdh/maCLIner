@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import MclCore
+@testable import MclTUI
 
 @Suite("MclCore Safety & Logic Tests")
 struct MclCoreTests {
@@ -13,7 +14,6 @@ struct MclCoreTests {
 
         let store = ConfigStore(configDirectoryURL: tmpDir)
         #expect(store.current.searchSensitivity == .strict)
-        #expect(store.current.confirmBeforeDelete == true)
 
         store.update { cfg in
             cfg.searchSensitivity = .enhanced
@@ -336,5 +336,907 @@ struct MclCoreTests {
         #expect(!trash.isSafeToDelete("/private/var"))
         #expect(!trash.isSafeToDelete("/private/etc"))
         #expect(!trash.isSafeToDelete("\(homePath)/.ssh"))
+    }
+
+    // MARK: - Phase 1 Regression Tests
+
+    @Test("MclConfig decodes legacy config.json containing removed confirmBeforeDelete key")
+    func legacyConfigDecodesConfirmBeforeDelete() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-legacy-cfg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let legacyJSON = """
+        {
+          "brewCleanupOnAppUninstall": true,
+          "confirmBeforeDelete": false,
+          "customAppFolders": ["/Applications", "~/Apps"],
+          "searchSensitivity": "deep",
+          "searchTextContent": true
+        }
+        """
+        let configURL = tmpDir.appendingPathComponent("config.json")
+        try legacyJSON.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let decoded = try JSONDecoder().decode(MclConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.searchSensitivity == .deep)
+        #expect(decoded.searchTextContent == true)
+        #expect(decoded.brewCleanupOnAppUninstall == true)
+        #expect(decoded.customAppFolders == ["/Applications", "~/Apps"])
+
+        let store = ConfigStore(configDirectoryURL: tmpDir)
+        #expect(store.current == decoded)
+    }
+
+    @Test("TrashManager 4-layer validator blocks protected subtrees, container roots, malformed inputs, symlinks, ancestors, and enforces PKG receipt allowlist")
+    func trashManagerFourLayerProtection() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-trash-4layer-\(UUID().uuidString)", isDirectory: true)
+        let customConfigParent = tmpRoot.appendingPathComponent("cfg-parent", isDirectory: true)
+        let customConfigDir = customConfigParent.appendingPathComponent("mcl", isDirectory: true)
+        try FileManager.default.createDirectory(at: customConfigDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let prot = SelfProtection(
+            executablePathOverride: "/usr/local/bin/mcl",
+            configDirectoryPath: customConfigDir.path
+        )
+        let trash = TrashManager(selfProtection: prot)
+
+        // Layer A: protected subtrees & descendants
+        let blockedSubtreePaths = [
+            "/etc/hosts",
+            "/private/etc/hosts",
+            "/usr/bin/ls",
+            "\(homePath)/.ssh/id_rsa",
+            "\(homePath)/Library/Keychains/login.keychain-db",
+            "\(homePath)/Library/Mobile Documents/iCloud~doc",
+            "\(homePath)/Documents/file.txt",
+            "\(homePath)/Library/Developer/Xcode/Archives/foo.xcarchive",
+            "\(homePath)/.ollama/models/x",
+            "\(homePath)/.claude/history.jsonl",
+            "\(homePath)/.local/bin/mcl"
+        ]
+        for path in blockedSubtreePaths {
+            #expect(!trash.isSafeToDelete(path), "Expected Layer A subtree path to be blocked: \(path)")
+        }
+
+        // Layer B: exact container roots
+        let blockedContainerRoots = [
+            "/",
+            "/tmp",
+            "/private/tmp",
+            "\(homePath)/Library/Caches",
+            "\(homePath)/Library/Application Support",
+            "/usr/local",
+            "/usr/local/bin"
+        ]
+        for path in blockedContainerRoots {
+            #expect(!trash.isSafeToDelete(path), "Expected Layer B root path to be blocked: \(path)")
+        }
+        // Narrow /usr/local/* child exception (non-self)
+        #expect(trash.isSafeToDelete("/usr/local/share/example-tool/readme.txt"))
+
+        // Layer 1: trailing slash, dot-dot normalization, relative paths, control characters
+        #expect(!trash.isSafeToDelete("/etc/"))
+        #expect(!trash.isSafeToDelete("/private/etc/"))
+        #expect(!trash.isSafeToDelete("/tmp/../etc/hosts"))
+        #expect(!trash.isSafeToDelete("etc/hosts"))
+        #expect(!trash.isSafeToDelete(""))
+        #expect(!trash.isSafeToDelete("/tmp/safe\0evil"))
+        #expect(!trash.isSafeToDelete("/tmp/safe\nevil"))
+        #expect(!trash.isSafeToDelete("/tmp/safe\revil"))
+
+        // Layer 2: symlink-to-protected-path detection (live symlink & dangling symlink)
+        let linkToHosts = tmpRoot.appendingPathComponent("hosts-link")
+        try FileManager.default.createSymbolicLink(atPath: linkToHosts.path, withDestinationPath: "/etc/hosts")
+        #expect(!trash.isSafeToDelete(linkToHosts.path))
+
+        let danglingToSSH = tmpRoot.appendingPathComponent("dangling-ssh-link")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingToSSH.path,
+            withDestinationPath: "\(homePath)/.ssh/nonexistent_private_key"
+        )
+        #expect(!trash.isSafeToDelete(danglingToSSH.path))
+
+        // Layer 3c: bidirectional containsProtectedPath ancestor protection
+        #expect(trash.containsProtectedPath("\(homePath)/.ollama"))
+        #expect(!trash.isSafeToDelete("\(homePath)/.ollama"))
+        #expect(trash.containsProtectedPath("\(homePath)/Library/Developer/Xcode"))
+        #expect(!trash.isSafeToDelete("\(homePath)/Library/Developer/Xcode"))
+        #expect(trash.containsProtectedPath("\(homePath)/Library/Application Support/MobileSync"))
+        #expect(!trash.isSafeToDelete("\(homePath)/Library/Application Support/MobileSync"))
+        #expect(trash.containsProtectedPath(customConfigParent.path))
+        #expect(!trash.isSafeToDelete(customConfigParent.path))
+        #expect(!trash.containsProtectedPath("/tmp/mcl-unrelated-safe-dir"))
+
+        // Third-party PKG receipt opt-in allowlist vs com.apple.* / self-protected / directory blocked
+        #expect(!trash.isSafeToDelete("/private/var/db/receipts/com.example.tool.plist"))
+        #expect(trash.isSafeToDelete("/private/var/db/receipts/com.example.tool.plist", allowThirdPartyPkgReceipts: true))
+        #expect(trash.isSafeToDelete("/private/var/db/receipts/com.example.tool.bom", allowThirdPartyPkgReceipts: true))
+        #expect(trash.isSafeToDelete("/var/db/receipts/com.example.tool.plist", allowThirdPartyPkgReceipts: true))
+        #expect(!trash.isSafeToDelete("/private/var/db/receipts/com.apple.pkg.Core.plist", allowThirdPartyPkgReceipts: true))
+        #expect(!trash.isSafeToDelete("/private/var/db/receipts/com.conniedbdh.maccliner.plist", allowThirdPartyPkgReceipts: true))
+        #expect(!trash.isSafeToDelete("/private/var/db/receipts", allowThirdPartyPkgReceipts: true))
+        #expect(!trash.isSafeToDelete("/private/var/db/receipts/com.example.tool.txt", allowThirdPartyPkgReceipts: true))
+    }
+
+    @Test("TrashManager.trashDirectoryContents refuses symlink directories without touching target contents")
+    func trashDirectoryContentsRefusesSymlink() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-symdir-\(UUID().uuidString)", isDirectory: true)
+        let realDir = tmpRoot.appendingPathComponent("real-target", isDirectory: true)
+        let secretFile = realDir.appendingPathComponent("important.txt")
+        let linkDir = tmpRoot.appendingPathComponent("symlink-dir")
+
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try "do not delete".write(to: secretFile, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: linkDir.path, withDestinationPath: realDir.path)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let trash = TrashManager()
+        let resNoSlash = trash.trashDirectoryContents(at: linkDir.path)
+        #expect(!resNoSlash.success)
+        #expect(resNoSlash.trashedCount == 0)
+
+        let resWithSlash = trash.trashDirectoryContents(at: linkDir.path + "/")
+        #expect(!resWithSlash.success)
+        #expect(resWithSlash.trashedCount == 0)
+
+        #expect(FileManager.default.fileExists(atPath: secretFile.path))
+    }
+
+    @Test("TrashManager assigns case-insensitive collision-free destinations and chunks oversized privileged moves")
+    func trashDestinationCollisionsAndChunking() throws {
+        let tmpBundle = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-bundle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpBundle, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpBundle) }
+
+        let sources = [
+            URL(fileURLWithPath: "/tmp/a/foo"),
+            URL(fileURLWithPath: "/tmp/b/foo-1"),
+            URL(fileURLWithPath: "/tmp/c/foo"),
+            URL(fileURLWithPath: "/tmp/d/Foo"),
+            URL(fileURLWithPath: "/tmp/e/FOO")
+        ]
+        let pairs = TrashManager.assignCollisionFreeDestinations(for: sources, in: tmpBundle.path)
+        #expect(pairs.count == 5)
+
+        let destNames = pairs.map { URL(fileURLWithPath: $0.dest).lastPathComponent }
+        let lowerNames = Set(destNames.map { $0.lowercased() })
+        #expect(lowerNames.count == 5)
+        #expect(destNames[0] == "foo")
+        #expect(destNames[1] == "foo-1")
+        #expect(destNames[2] == "foo-2")
+
+        // Chunking by pair count (350 items -> 150, 150, 50)
+        let manyPairs: [(sourcePath: String, dest: String)] = (0..<350).map { i in
+            ("/tmp/src/item-\(i)", "\(tmpBundle.path)/item-\(i)")
+        }
+        let countChunks = TrashManager.chunkPrivilegedMoves(manyPairs)
+        #expect(countChunks.count == 3)
+        #expect(countChunks[0].count == 150)
+        #expect(countChunks[1].count == 150)
+        #expect(countChunks[2].count == 50)
+        #expect(countChunks.allSatisfy { chunk in chunk.allSatisfy { $0.hasPrefix("/bin/mv -- ") } })
+
+        // Chunking by byte cap
+        let longSegment = String(repeating: "a", count: 200)
+        let longPairs: [(sourcePath: String, dest: String)] = (0..<12).map { i in
+            ("/tmp/\(longSegment)/file-\(i)", "\(tmpBundle.path)/\(longSegment)-dst-\(i)")
+        }
+        let byteChunks = TrashManager.chunkPrivilegedMoves(longPairs, maxPairsPerChunk: 150, maxCommandBytes: 1024)
+        #expect(byteChunks.count > 1)
+        #expect(byteChunks.flatMap { $0 }.count == 12)
+    }
+
+    @Test("SelfProtection protects ~/.local/bin and custom configDirectoryPath bidirectionally")
+    func selfProtectionLocalBinAndCustomConfig() {
+        let prot = SelfProtection(
+            executablePathOverride: "/usr/local/bin/mcl",
+            configDirectoryPath: "/tmp/mcl-custom-root/nested/config"
+        )
+        #expect(prot.configDirectoryPath == "/tmp/mcl-custom-root/nested/config")
+        #expect(prot.isProtectedPath("\(homePath)/.local/bin"))
+        #expect(prot.isProtectedPath("\(homePath)/.local/bin/mcl"))
+        #expect(prot.isProtectedPath("\(homePath)/.local"))
+        #expect(prot.containsProtectedPath("\(homePath)/.local"))
+        #expect(prot.isProtectedPath("/tmp/mcl-custom-root/nested/config"))
+        #expect(prot.isProtectedPath("/tmp/mcl-custom-root/nested/config/config.json"))
+        #expect(prot.isProtectedPath("/tmp/mcl-custom-root"))
+        #expect(prot.containsProtectedPath("/tmp/mcl-custom-root"))
+        #expect(!prot.isProtectedPath("/tmp/mcl-other-root"))
+    }
+
+    @Test("PKGManager preserves paths containing ._ in directories, skips ._ AppleDouble basenames, and excludes shared BOM files")
+    func pkgManagerBOMParsingAndSharedFiltering() {
+        let bomOutput = """
+        .
+        ./Library/Application Support/foo._bar/tool.dylib
+        ./Library/Application Support/foo._bar/._tool.dylib
+        ./usr/local/share/my._plugin/data.txt
+        ./usr/local/bin/._hidden_resource_fork
+        ./Applications/.DS_Store
+        ./usr/local/bin/mytool
+        """
+        let parsed = PKGManager.parseBOMListing(bomOutput, installPrefix: "/")
+        #expect(parsed.contains("/Library/Application Support/foo._bar/tool.dylib"))
+        #expect(parsed.contains("/usr/local/share/my._plugin/data.txt"))
+        #expect(parsed.contains("/usr/local/bin/mytool"))
+        #expect(!parsed.contains("/Library/Application Support/foo._bar/._tool.dylib"))
+        #expect(!parsed.contains("/usr/local/bin/._hidden_resource_fork"))
+        #expect(!parsed.contains("/Applications/.DS_Store"))
+
+        let sharedKey = PKGManager.canonicalBOMPathKey("/usr/local/lib/libshared.dylib")
+        let ownKey = PKGManager.canonicalBOMPathKey("/usr/local/lib/libmine.dylib")
+        let firmlinkKey = PKGManager.canonicalBOMPathKey("/var/opt/shared.dat")
+        #expect(firmlinkKey == PKGManager.canonicalBOMPathKey("/private/var/opt/shared.dat"))
+
+        let sharedIndex: [String: Set<String>] = [
+            sharedKey: ["com.other.runtime"],
+            ownKey: ["com.target.pkg"],
+            firmlinkKey: ["com.other.runtime", "com.target.pkg"]
+        ]
+        let candidates = [
+            "/usr/local/lib/libshared.dylib",
+            "/usr/local/lib/libmine.dylib",
+            "/private/var/opt/shared.dat",
+            "/usr/local/bin/unique-tool"
+        ]
+        let (unshared, skipped) = PKGManager.filterUnsharedFiles(
+            candidates,
+            excludingPackageId: "com.target.pkg",
+            sharedBOMIndex: sharedIndex
+        )
+        #expect(skipped == 2)
+        #expect(unshared == ["/usr/local/lib/libmine.dylib", "/usr/local/bin/unique-tool"])
+    }
+
+    @Test("AppCondition.matches enforces strict bundle ID equality and explicit prefixes only")
+    func appConditionStrictMatching() {
+        let conditions = SearchConditions.appConditions()
+        let vscode = conditions.first(where: { $0.rawBundleId == "com.microsoft.vscode" })
+        let firefox = conditions.first(where: { $0.rawBundleId == "org.mozilla.firefox" })
+        let jetbrains = conditions.first(where: { $0.bundleIdPrefixes.contains("com.jetbrains.") })
+
+        #expect(vscode != nil)
+        #expect(firefox != nil)
+        #expect(jetbrains != nil)
+
+        #expect(vscode?.matches(bundleIdentifier: "com.microsoft.VSCode") == true)
+        #expect(vscode?.matches(bundleIdentifier: "com.microsoft.VSCodeInsiders") == false)
+
+        #expect(firefox?.matches(bundleIdentifier: "org.mozilla.firefox") == true)
+        #expect(firefox?.matches(bundleIdentifier: "org.mozilla.firefox.nightly") == false)
+
+        #expect(jetbrains?.matches(bundleIdentifier: "com.jetbrains.intellij") == true)
+        #expect(jetbrains?.matches(bundleIdentifier: "com.jetbrains.pycharm") == true)
+        #expect(jetbrains?.matches(bundleIdentifier: "com.other.jetbrains") == false)
+    }
+
+    @Test("AppPathsFetcher protects sibling variants (VSCode/Firefox) and does not recurse into sibling app folders")
+    func appPathsFetcherSiblingProtectionAndNoRecursion() async throws {
+        let vscode = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Visual Studio Code.app"),
+            bundleIdentifier: "com.microsoft.VSCode",
+            appName: "Visual Studio Code",
+            appVersion: "1.95"
+        )
+        let vscodeInsiders = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Visual Studio Code - Insiders.app"),
+            bundleIdentifier: "com.microsoft.VSCodeInsiders",
+            appName: "Visual Studio Code - Insiders",
+            appVersion: "1.96"
+        )
+        let firefox = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Firefox.app"),
+            bundleIdentifier: "org.mozilla.firefox",
+            appName: "Firefox",
+            appVersion: "132.0"
+        )
+        let firefoxNightly = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Firefox Nightly.app"),
+            bundleIdentifier: "org.mozilla.firefox.nightly",
+            appName: "Firefox Nightly",
+            appVersion: "134.0"
+        )
+        let cursor = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Cursor.app"),
+            bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+            appName: "Cursor",
+            appVersion: "0.44"
+        )
+        let obsidian = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Obsidian.app"),
+            bundleIdentifier: "md.obsidian",
+            appName: "Obsidian",
+            appVersion: "1.7"
+        )
+        let slack = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Slack.app"),
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            appName: "Slack",
+            appVersion: "4.40"
+        )
+        let allApps = [vscode, vscodeInsiders, firefox, firefoxNightly, cursor, obsidian, slack]
+
+        // Uninstalling VS Code Insiders must protect stable VS Code Application Support/Code & plist
+        let insidersFetcher = AppPathsFetcher(
+            appInfo: vscodeInsiders,
+            allApps: allApps,
+            sensitivity: .deep,
+            steamGames: []
+        )
+        #expect(insidersFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Application Support/Code")
+        ))
+        #expect(insidersFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Application Support/Code/User/settings.json")
+        ))
+        #expect(insidersFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Preferences/com.microsoft.VSCode.plist")
+        ))
+        #expect(!insidersFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Application Support/Code - Insiders")
+        ))
+
+        // Uninstalling Firefox Nightly must protect stable Firefox
+        let nightlyFetcher = AppPathsFetcher(
+            appInfo: firefoxNightly,
+            allApps: allApps,
+            sensitivity: .deep,
+            steamGames: []
+        )
+        #expect(nightlyFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Application Support/Firefox")
+        ))
+        #expect(nightlyFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Preferences/org.mozilla.firefox.plist")
+        ))
+        #expect(!nightlyFetcher.isProtectedSystemOrSiblingURL(
+            URL(fileURLWithPath: "\(homePath)/Library/Preferences/org.mozilla.firefox.nightly.plist")
+        ))
+
+        // End-to-end recursion guard: scanning a mock Library root must NOT recurse into Cursor, Obsidian, or Slack
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-sibling-rec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let targetApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/TargetWidget.app"),
+            bundleIdentifier: "com.example.targetwidget",
+            appName: "TargetWidget",
+            appVersion: "1.0"
+        )
+        for siblingName in ["Cursor", "Obsidian", "Slack"] {
+            let siblingDir = tmpRoot.appendingPathComponent(siblingName, isDirectory: true)
+            try FileManager.default.createDirectory(at: siblingDir, withIntermediateDirectories: true)
+            try "nested".write(
+                to: siblingDir.appendingPathComponent("targetwidget-plugin.json"),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
+        let ownDir = tmpRoot.appendingPathComponent("TargetWidget", isDirectory: true)
+        try FileManager.default.createDirectory(at: ownDir, withIntermediateDirectories: true)
+        try "own".write(to: ownDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+
+        var customLocs = Locations()
+        customLocs.apps.paths = [tmpRoot.path]
+        let recFetcher = AppPathsFetcher(
+            appInfo: targetApp,
+            allApps: allApps + [targetApp],
+            locations: customLocs,
+            sensitivity: .deep,
+            steamGames: []
+        )
+        let foundPaths = await recFetcher.findRelatedFiles().map(\.url.path)
+        #expect(foundPaths.contains(ownDir.path))
+        #expect(!foundPaths.contains(where: { $0.contains("/Cursor/") || $0.hasSuffix("/Cursor") }))
+        #expect(!foundPaths.contains(where: { $0.contains("/Obsidian/") || $0.hasSuffix("/Obsidian") }))
+        #expect(!foundPaths.contains(where: { $0.contains("/Slack/") || $0.hasSuffix("/Slack") }))
+    }
+
+    @Test("AppPathsFetcher validates bundle IDs, safeLettersOnlyName, and non-dataless regular files")
+    func bundleIdAndLettersOnlyHardening() throws {
+        #expect(!AppPathsFetcher.isValidBundleIdentifier("a.b"))
+        #expect(!AppPathsFetcher.isValidBundleIdentifier("ab"))
+        #expect(!AppPathsFetcher.isValidBundleIdentifier("com."))
+        #expect(!AppPathsFetcher.isValidBundleIdentifier(".app"))
+        #expect(!AppPathsFetcher.isValidBundleIdentifier("com.a.b"))
+        #expect(!AppPathsFetcher.isValidBundleIdentifier("com.bad/id"))
+        #expect(AppPathsFetcher.isValidBundleIdentifier("com.example.app"))
+        #expect(AppPathsFetcher.isValidBundleIdentifier("org.mozilla.firefox"))
+
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "1password") == nil)
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "notes2") == nil)
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "code2") == nil)
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "app2") == nil)
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "foo2bar") == nil)
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "slack") == nil)
+        #expect(AppPathsFetcher.safeLettersOnlyName(formattedAppName: "photoshop2026") == "photoshop")
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-regfile-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let regFile = tmpRoot.appendingPathComponent("sample.plist")
+        try "hello".write(to: regFile, atomically: true, encoding: .utf8)
+        let symFile = tmpRoot.appendingPathComponent("sym.plist")
+        try FileManager.default.createSymbolicLink(atPath: symFile.path, withDestinationPath: regFile.path)
+
+        let regRes = AppPathsFetcher.isRegularNonDatalessFile(atPath: regFile.path)
+        #expect(regRes.isRegular)
+        #expect(regRes.size == 5)
+        #expect(!AppPathsFetcher.isRegularNonDatalessFile(atPath: symFile.path).isRegular)
+        #expect(!AppPathsFetcher.isRegularNonDatalessFile(atPath: tmpRoot.path).isRegular)
+    }
+
+    @Test("SteamLibraryScanner and OrphanScanner protect installed Steam games (RimWorld) and /Applications/Utilities while flagging real orphans")
+    func steamLibraryAndUtilitiesOrphanProtection() throws {
+        // 1. VDF parsing (modern nested + legacy numeric + spaces)
+        let sampleVDF = """
+        "libraryfolders"
+        {
+            "0"
+            {
+                "path"      "/Users/tester/Library/Application Support/Steam"
+                "label"     ""
+            }
+            "1"
+            {
+                "path"      "/Volumes/External SSD/SteamLibrary"
+            }
+            "2"     "/Volumes/LegacyDrive/Steam Games"
+        }
+        """
+        let libPaths = SteamLibraryScanner.parseLibraryFoldersVDF(sampleVDF)
+        #expect(libPaths == [
+            "/Users/tester/Library/Application Support/Steam",
+            "/Volumes/External SSD/SteamLibrary",
+            "/Volumes/LegacyDrive/Steam Games"
+        ])
+
+        // 2. ACF parsing
+        let rimworldACF = """
+        "AppState"
+        {
+            "appid"         "294100"
+            "Universe"      "1"
+            "name"          "RimWorld"
+            "StateFlags"    "4"
+            "installdir"    "RimWorld"
+        }
+        """
+        let manifest = SteamLibraryScanner.parseAppManifestACF(rimworldACF)
+        #expect(manifest?.appId == "294100")
+        #expect(manifest?.name == "RimWorld")
+        #expect(manifest?.installDir == "RimWorld")
+
+        // 3. End-to-end fake Steam library scan for RimWorld
+        let tmpSteam = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-steam-\(UUID().uuidString)", isDirectory: true)
+        let steamapps = tmpSteam.appendingPathComponent("steamapps", isDirectory: true)
+        let rimworldContents = steamapps
+            .appendingPathComponent("common/RimWorld/RimWorldMac.app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: rimworldContents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpSteam) }
+
+        try rimworldACF.write(
+            to: steamapps.appendingPathComponent("appmanifest_294100.acf"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let rimworldPlist: [String: Any] = [
+            "CFBundleIdentifier": "unity.Ludeon Studios.RimWorld by Ludeon Studios",
+            "CFBundleName": "RimWorld by Ludeon Studios",
+            "CFBundleExecutable": "RimWorldMac"
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: rimworldPlist, format: .xml, options: 0)
+        try plistData.write(to: rimworldContents.appendingPathComponent("Info.plist"))
+
+        let discoveredGames = SteamLibraryScanner.scanLibrary(at: tmpSteam.path)
+        #expect(discoveredGames.count == 1)
+        #expect(discoveredGames[0].name == "RimWorld")
+        #expect(discoveredGames[0].companies.contains("Ludeon Studios"))
+
+        // 4. OrphanScanner protects RimWorld & /Applications/Utilities apps while still flagging real orphans
+        let utilApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Utilities/CustomDiagUtility.app"),
+            bundleIdentifier: "com.example.customdiagutility",
+            appName: "CustomDiagUtility",
+            appVersion: "1.0"
+        )
+        let scanner = OrphanScanner(
+            installedApps: [],
+            sensitivity: .deep,
+            utilitiesApps: [utilApp],
+            steamGames: discoveredGames
+        )
+
+        #expect(scanner.shouldSkipCandidate(
+            name: "unity.Ludeon Studios.RimWorld by Ludeon Studios.plist",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Preferences/unity.Ludeon Studios.RimWorld by Ludeon Studios.plist")
+        ))
+        #expect(scanner.shouldSkipCandidate(
+            name: "RimWorld by Ludeon Studios",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/RimWorld by Ludeon Studios")
+        ))
+        #expect(scanner.shouldSkipCandidate(
+            name: "Ludeon Studios",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/Ludeon Studios")
+        ))
+        #expect(scanner.shouldSkipCandidate(
+            name: "com.ludeon.rimworld",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Caches/com.ludeon.rimworld")
+        ))
+        #expect(scanner.shouldSkipCandidate(
+            name: "com.example.customdiagutility.plist",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Preferences/com.example.customdiagutility.plist")
+        ))
+
+        // Unrelated uninstalled apps & Unity games must still be flagged as orphans
+        #expect(!scanner.shouldSkipCandidate(
+            name: "unity.RemovedStudio.GhostGame.plist",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Preferences/unity.RemovedStudio.GhostGame.plist")
+        ))
+        #expect(!scanner.shouldSkipCandidate(
+            name: "com.uninstalledvendor.phantomapp.plist",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Preferences/com.uninstalledvendor.phantomapp.plist")
+        ))
+    }
+
+    @Test("ProcessRunner hardens systemEnvironment and augmentedEnvironment PATH ordering")
+    func processRunnerPathHardening() {
+        #expect(ProcessRunner.systemEnvironment["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin")
+
+        let augPath = ProcessRunner.augmentedEnvironment["PATH"] ?? ""
+        let parts = augPath.split(separator: ":").map(String.init)
+        #expect(!parts.contains("."))
+        #expect(parts.allSatisfy { $0.hasPrefix("/") })
+
+        let usrBinIdx = parts.firstIndex(of: "/usr/bin")
+        let localBinIdx = parts.firstIndex(of: "\(homePath)/.local/bin")
+        #expect(usrBinIdx != nil)
+        #expect(localBinIdx != nil)
+        if let u = usrBinIdx, let l = localBinIdx {
+            #expect(u < l)
+        }
+    }
+
+    @Test("HomebrewService.requiresInteractiveSudo rejects password-manager names and matches real sudo prompts")
+    func homebrewInteractiveSudoDetection() {
+        // False-positive rejection
+        #expect(!HomebrewService.requiresInteractiveSudo(output: "Error: Cask '1password' is already installed."))
+        #expect(!HomebrewService.requiresInteractiveSudo(output: "Error: Failed to install KeePassXC password manager."))
+        #expect(!HomebrewService.requiresInteractiveSudo(output: "Caveats: Enter your 1Password vault password when prompted."))
+        #expect(!HomebrewService.requiresInteractiveSudo(output: "Error: No available formula with the name \"sudo-helper\"."))
+
+        // True sudo/password prompt matching
+        #expect(HomebrewService.requiresInteractiveSudo(output: "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper"))
+        #expect(HomebrewService.requiresInteractiveSudo(output: "sudo: a password is required"))
+        #expect(HomebrewService.requiresInteractiveSudo(output: "[sudo] password for user:"))
+        #expect(HomebrewService.requiresInteractiveSudo(output: "==> Running installer for pkg\nPassword:"))
+    }
+
+    @Test("LaunchServiceItem reports UNKNOWN (sudo) state accurately when root status is unavailable")
+    func launchServiceUnknownState() {
+        let unknownDaemon = LaunchServiceItem(
+            label: "com.example.daemon",
+            path: "/Library/LaunchDaemons/com.example.daemon.plist",
+            domain: "global",
+            status: "Unknown (sudo)",
+            pid: nil,
+            type: .daemon,
+            bundlePath: nil,
+            loadState: .unknown
+        )
+        #expect(unknownDaemon.statusSummary == "UNKNOWN (sudo)")
+        #expect(unknownDaemon.isLoadStatusUnknown == true)
+        #expect(unknownDaemon.isLoaded == false)
+        #expect(unknownDaemon.launchctlNeedsRoot == true)
+
+        // Verify fallback inference when loadState is omitted
+        let inferredUnknown = LaunchServiceItem(
+            label: "com.example.daemon2",
+            path: "/Library/LaunchDaemons/com.example.daemon2.plist",
+            domain: "global",
+            status: "Unknown (sudo)",
+            pid: nil,
+            type: .daemon,
+            bundlePath: nil
+        )
+        #expect(inferredUnknown.loadState == .unknown)
+        #expect(inferredUnknown.statusSummary == "UNKNOWN (sudo)")
+        #expect(inferredUnknown.isLoadStatusUnknown == true)
+
+        let unloadedAgent = LaunchServiceItem(
+            label: "com.example.agent",
+            path: "\(homePath)/Library/LaunchAgents/com.example.agent.plist",
+            domain: "user",
+            status: "Not Loaded",
+            pid: nil,
+            type: .agent,
+            bundlePath: nil
+        )
+        #expect(unloadedAgent.loadState == .unloaded)
+        #expect(unloadedAgent.statusSummary == "UNLOADED")
+        #expect(!unloadedAgent.isLoadStatusUnknown)
+    }
+
+    // MARK: - Phase 2 Verification Tests
+
+    @Test("deduplicateBatchRelatedFiles collapses APFS case-insensitive duplicates and ancestor-covered children, and totalSizeOnDisk avoids double-counting hardlinks")
+    func batchDeduplicationAndHardlinkSize() throws {
+        let items: [AppRelatedFile] = [
+            AppRelatedFile(url: URL(fileURLWithPath: "/tmp/BatchApp/Support/child.db"), category: .applicationSupport, size: 100),
+            AppRelatedFile(url: URL(fileURLWithPath: "/tmp/BatchApp/Support"), category: .applicationSupport, size: 500),
+            AppRelatedFile(url: URL(fileURLWithPath: "/tmp/batchapp/support/"), category: .applicationSupport, size: 500),
+            AppRelatedFile(url: URL(fileURLWithPath: "/tmp/BatchApp/Support/nested/deep.log"), category: .logs, size: 50),
+            AppRelatedFile(url: URL(fileURLWithPath: "/tmp/BatchApp/Prefs.plist"), category: .preferences, size: 20),
+            AppRelatedFile(url: URL(fileURLWithPath: "/tmp/BATCHAPP/prefs.plist"), category: .preferences, size: 20),
+        ]
+
+        let deduped = deduplicateBatchRelatedFiles(items)
+        #expect(deduped.map(\.url.path) == [
+            "/tmp/BatchApp/Support",
+            "/tmp/BatchApp/Prefs.plist"
+        ])
+
+        // Hardlink size deduplication
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-hardlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let origFile = tmpDir.appendingPathComponent("original.bin")
+        let linkFile = tmpDir.appendingPathComponent("hardlink.bin")
+        let payload = Data(repeating: 0x5A, count: 65_536)
+        try payload.write(to: origFile)
+
+        let sizeSingle = totalSizeOnDisk(for: tmpDir)
+        #expect(sizeSingle >= 65_536)
+
+        let linkRC = link(origFile.path, linkFile.path)
+        #expect(linkRC == 0)
+
+        let sizeWithHardlink = totalSizeOnDisk(for: tmpDir)
+        #expect(sizeWithHardlink == sizeSingle)
+    }
+
+    @Test("TrashManager writes user-owned restore-paths.txt, preflights immutable bundles, and PluginScanner restricts Audio extensions")
+    func trashManifestPreflightAndPluginAudioFilter() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-trash-p2-\(UUID().uuidString)", isDirectory: true)
+        let bundleDir = tmpRoot.appendingPathComponent("bundle", isDirectory: true)
+        let sampleDir = tmpRoot.appendingPathComponent("sample-bundle", isDirectory: true)
+        let lockedFile = sampleDir.appendingPathComponent("locked.dat")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sampleDir, withIntermediateDirectories: true)
+        try "hello".write(to: lockedFile, atomically: true, encoding: .utf8)
+        defer {
+            _ = chflags(lockedFile.path, 0)
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
+
+        // 1. restore-paths.txt manifest
+        let manifestURL = try TrashManager.writeRestorePathsManifest(
+            entries: [
+                (destName: "Demo.app", originalPath: "/Applications/Demo.app"),
+                (destName: "demo-1.plist", originalPath: "\(homePath)/Library/Preferences/com.example.demo.plist")
+            ],
+            in: bundleDir.path
+        )
+        let manifestContent = try String(contentsOf: manifestURL, encoding: .utf8)
+        #expect(manifestContent == "Demo.app -> /Applications/Demo.app\ndemo-1.plist -> \(homePath)/Library/Preferences/com.example.demo.plist\n")
+
+        var st = stat()
+        #expect(lstat(manifestURL.path, &st) == 0)
+        #expect(st.st_uid == getuid())
+        let mode = st.st_mode & 0o777
+        #expect((mode & 0o002) == 0)
+        #expect(mode == 0o600 || mode == 0o644)
+
+        // 2. checkBundleRemovable preflight
+        #expect(TrashManager.shared.checkBundleRemovable(at: sampleDir) == .removable)
+
+        let flagRC = chflags(lockedFile.path, UInt32(UF_IMMUTABLE))
+        #expect(flagRC == 0)
+        let blockedCheck = TrashManager.shared.checkBundleRemovable(at: sampleDir)
+        if case .blocked = blockedCheck {
+            // Expected
+        } else {
+            Issue.record("Expected .blocked for immutable item inside dir, got \(blockedCheck)")
+        }
+        #expect(chflags(lockedFile.path, 0) == 0)
+
+        // User-owned read-only (0o444) files inside a writable directory must stay `.removable` (e.g. Go modcache)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: lockedFile.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedFile.path) }
+        #expect(TrashManager.shared.checkBundleRemovable(at: bundleDir) == .removable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedFile.path)
+
+        // 3. PluginScanner Audio extension allowlist + Motion Templates guard
+        let validAudio = [
+            "Synth.component", "EQ.vst", "Reverb.vst3", "Comp.dpm",
+            "Delay.aaxplugin", "Driver.bundle", "Filter.lv2", "Meter.clap"
+        ]
+        for fileName in validAudio {
+            let url = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/Components/\(fileName)")
+            #expect(PluginScanner.matchesCategoryExtension(url, category: "Audio"), "Expected Audio allowlist to accept \(fileName)")
+        }
+        let invalidAudio = ["ReadMe.txt", "cover.png", ".DS_Store", "Manual.pdf"]
+        for fileName in invalidAudio {
+            let url = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/Components/\(fileName)")
+            #expect(!PluginScanner.matchesCategoryExtension(url, category: "Audio"), "Expected Audio allowlist to reject \(fileName)")
+        }
+
+        let motionPaths = Locations().plugins.subcategories["Motion Templates"] ?? []
+        #expect(!motionPaths.contains(where: { $0.contains("Movies/Motion Templates") }))
+    }
+
+    @Test("TUI sanitizeDisplayName, filterRowIndices, and validateCustomAppFolder enforce safety and Cyrillic fidelity")
+    func tuiSanitizerFilterAndValidation() {
+        // 1. sanitizeDisplayName
+        let dirty = "\u{1B}[31mRed\u{1B}[0m \u{1B}]0;title\u{07}Safe\u{00}\u{07}\n\r\t\u{85}\u{9B} \u{202E}gpj.exe\u{2066} Привет мир"
+        let clean = sanitizeDisplayName(dirty)
+        #expect(clean == "Red Safe gpj.exe Привет мир")
+        #expect(sanitizeDisplayName("Кириллица + UTF-8 🚀") == "Кириллица + UTF-8 🚀")
+
+        // 2. filterRowIndices
+        let rows = [
+            (name: "Alpha Tool", sub: "com.example.alpha"),
+            (name: "Кинотеатр Плеер", sub: "com.example.kino"),
+            (name: "Beta Studio", sub: "com.example.beta"),
+            (name: "Медиа Плеер Pro", sub: "com.example.media")
+        ]
+        #expect(filterRowIndices(in: rows, query: "") { [$0.name, $0.sub] } == [0, 1, 2, 3])
+        #expect(filterRowIndices(in: rows, query: "beta") { [$0.name, $0.sub] } == [2])
+        #expect(filterRowIndices(in: rows, query: "плеер") { [$0.name, $0.sub] } == [1, 3])
+        #expect(filterRowIndices(in: rows, query: "nonexistent") { [$0.name, $0.sub] }.isEmpty)
+
+        // 3. validateCustomAppFolder
+        let invalidFolders = [
+            "/",
+            "/System",
+            "/etc",
+            "~",
+            "/nonexistent-mcl-custom-folder-\(UUID().uuidString)"
+        ]
+        for folder in invalidFolders {
+            let res = validateCustomAppFolder(folder)
+            #expect(res.normalizedPath == nil, "Expected rejection for \(folder)")
+            #expect(res.error != nil, "Expected error message for \(folder)")
+        }
+
+        let validRes = validateCustomAppFolder("/Applications")
+        #expect(validRes.normalizedPath == "/Applications")
+        #expect(validRes.error == nil)
+    }
+
+    @Test("Config backup, CLI dotdir protection, sibling-install guard, mdfind timeout, and DevScanner Phase 2 guards")
+    func configBackupCliDotdirsSiblingGuardMdfindTimeoutAndDevScanner() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-p2-core-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        // 1. ConfigStore.loadOrResetConfig backup on corrupted JSON
+        let cfgDir = tmpRoot.appendingPathComponent("cfg", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        let configURL = cfgDir.appendingPathComponent("config.json")
+        let brokenBytes = "{ invalid json ::: not valid"
+        try brokenBytes.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let loaded = ConfigStore.loadOrResetConfig(at: configURL)
+        #expect(loaded == MclConfig.default)
+
+        let backupURL = cfgDir.appendingPathComponent("config.json.bak")
+        #expect(FileManager.default.fileExists(atPath: backupURL.path))
+        #expect(try String(contentsOf: backupURL, encoding: .utf8) == brokenBytes)
+
+        let resetData = try Data(contentsOf: configURL)
+        let decodedReset = try JSONDecoder().decode(MclConfig.self, from: resetData)
+        #expect(decodedReset == MclConfig.default)
+
+        // 2. CLI dotdirs (~/.claude, ~/.codex, ~/.gemini + descendants) in AppPathsFetcher & OrphanScanner
+        let probeApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Claude.app"),
+            bundleIdentifier: "com.anthropic.claudefordesktop",
+            appName: "Claude",
+            appVersion: "1.0"
+        )
+        let cliFetcher = AppPathsFetcher(appInfo: probeApp, allApps: [probeApp], sensitivity: .deep, steamGames: [])
+        let orphanScanner = OrphanScanner(installedApps: [], sensitivity: .deep, utilitiesApps: [], steamGames: [], mdfindAppPaths: [])
+
+        for dotdir in [".claude", ".codex", ".gemini"] {
+            let rootURL = URL(fileURLWithPath: "\(homePath)/\(dotdir)")
+            let childURL = URL(fileURLWithPath: "\(homePath)/\(dotdir)/settings.json")
+            #expect(AppPathsFetcher.isProtectedCLIDotdirPath(rootURL.path))
+            #expect(AppPathsFetcher.isProtectedCLIDotdirPath(childURL.path))
+            #expect(cliFetcher.isProtectedSystemOrSiblingURL(rootURL))
+            #expect(cliFetcher.isProtectedSystemOrSiblingURL(childURL))
+            #expect(orphanScanner.shouldSkipCandidate(name: dotdir, url: rootURL))
+            #expect(orphanScanner.shouldSkipCandidate(name: "settings.json", url: childURL))
+        }
+
+        // 3. Sibling-install guard: duplicate bundle ID at two different bundle paths
+        let copy1URL = tmpRoot.appendingPathComponent("Copy1/DupSibling.app", isDirectory: true)
+        let copy2URL = tmpRoot.appendingPathComponent("Copy2/DupSibling.app", isDirectory: true)
+        let mockLibDir = tmpRoot.appendingPathComponent("MockLibrary", isDirectory: true)
+        let sharedSupportDir = mockLibDir.appendingPathComponent("DupSibling", isDirectory: true)
+        try FileManager.default.createDirectory(at: copy1URL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: copy2URL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sharedSupportDir, withIntermediateDirectories: true)
+        try "shared".write(to: sharedSupportDir.appendingPathComponent("data.db"), atomically: true, encoding: .utf8)
+
+        let copy1 = AppInfo(
+            path: copy1URL,
+            bundleIdentifier: "com.example.dupsibling",
+            appName: "DupSibling",
+            appVersion: "1.0"
+        )
+        let copy2 = AppInfo(
+            path: copy2URL,
+            bundleIdentifier: "com.example.dupsibling",
+            appName: "DupSibling",
+            appVersion: "2.0"
+        )
+        var customLocs = Locations()
+        customLocs.apps.paths = [mockLibDir.path]
+
+        let dupFetcher = AppPathsFetcher(
+            appInfo: copy1,
+            allApps: [copy1, copy2],
+            locations: customLocs,
+            sensitivity: .deep,
+            steamGames: []
+        )
+        #expect(dupFetcher.hasDuplicateSiblingInstall == true)
+        let dupFiles = await dupFetcher.findRelatedFiles()
+        #expect(dupFiles.count == 1)
+        #expect(dupFiles.first?.url.standardizedFileURL.path == copy1URL.standardizedFileURL.path)
+
+        let singleFetcher = AppPathsFetcher(
+            appInfo: copy1,
+            allApps: [copy1],
+            locations: customLocs,
+            sensitivity: .deep,
+            steamGames: []
+        )
+        #expect(singleFetcher.hasDuplicateSiblingInstall == false)
+
+        // 4. Non-blocking mdfind timeout fallback
+        let start = Date()
+        let timedOutPaths = AppScanner.discoverMDfindAppPaths(
+            timeoutSeconds: 0.2,
+            executable: "/bin/sleep",
+            arguments: ["5"]
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(timedOutPaths.isEmpty)
+        #expect(elapsed < 1.5)
+
+        // 5. DevScanner pipProtectionReason(name:location:) & shouldSkipOrphanedWorkspacePath
+        let userSite = "\(homePath)/Library/Python/3.12/lib/python/site-packages"
+        #expect(DevScanner.pipProtectionReason(name: "pip", location: userSite) != nil)
+        #expect(DevScanner.pipProtectionReason(name: "setuptools", location: userSite) != nil)
+        #expect(DevScanner.pipProtectionReason(name: "wheel", location: userSite) != nil)
+        #expect(DevScanner.pipProtectionReason(name: "requests", location: "/opt/homebrew/lib/python3.13/site-packages") != nil)
+        #expect(DevScanner.pipProtectionReason(name: "requests", location: userSite) == nil)
+
+        #expect(DevScanner.shouldSkipOrphanedWorkspacePath("\(homePath)/Library/CloudStorage/GoogleDrive-user/My Drive/Repo"))
+        #expect(DevScanner.shouldSkipOrphanedWorkspacePath("\(homePath)/Library/Mobile Documents/com~apple~CloudDocs/Repo"))
+        #expect(!DevScanner.shouldSkipOrphanedWorkspacePath("\(homePath)/Projects/LocalRepo"))
+
+        // 6. Display name resolution prefers bundle filename (e.g. "Visual Studio Code" over short "Code")
+        let vscodeInfo: [String: Any] = ["CFBundleDisplayName": "Code", "CFBundleName": "Code"]
+        let vscodeURL = URL(fileURLWithPath: "/Applications/Visual Studio Code.app")
+        #expect(AppScanner.resolveDisplayAppName(infoDict: vscodeInfo, bundleURL: vscodeURL) == "Visual Studio Code")
+        let dottedAppURL = URL(fileURLWithPath: "/Applications/My.app.Tool.app")
+        #expect(AppScanner.resolveDisplayAppName(infoDict: [:], bundleURL: dottedAppURL) == "My.app.Tool")
     }
 }

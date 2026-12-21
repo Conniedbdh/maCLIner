@@ -74,7 +74,6 @@ public struct Locations: Sendable {
             "\(h)/Library/Preferences/ByHost",
             "/Applications",
             "/Users/Shared",
-            "/Users/Library",
             "/Users/Shared/Library/Application Support",
             "/Library",
             "/Library/Application Support/CrashReporter",
@@ -174,7 +173,6 @@ public struct Locations: Sendable {
                 "\(h)/Library/Safari/Extensions"
             ],
             "Motion Templates": [
-                "\(h)/Movies/Motion Templates",
                 "/Library/Application Support/Final Cut Pro System Support/Plug-ins"
             ],
             "Spotlight": [

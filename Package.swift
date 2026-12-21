@@ -37,7 +37,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MclCoreTests",
-            dependencies: ["MclCore"],
+            dependencies: ["MclCore", "MclTUI"],
             path: "Tests/MclCoreTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

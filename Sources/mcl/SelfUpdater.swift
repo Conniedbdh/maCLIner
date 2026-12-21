@@ -40,7 +40,7 @@ enum SelfUpdater {
             }
 
             let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-            let latestVersion = release.tag_name.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            let latestVersion = stripLeadingV(release.tag_name)
             if !isNewer(latest: latestVersion, current: MclMeta.version) {
                 print("macCLIner v\(MclMeta.version) is already up to date.")
                 return 0
@@ -57,31 +57,60 @@ enum SelfUpdater {
                 return 1
             }
 
-            print("Downloading \(binaryAsset.name)...")
-            let (binData, binResp) = try await URLSession.shared.data(from: downloadURL)
-            if let http = binResp as? HTTPURLResponse, http.statusCode != 200 {
-                fputs("Error: Download failed with HTTP \(http.statusCode).\n", stderr)
+            // Fail-closed: require a SHA-256 checksum asset in the release before downloading or installing.
+            let expectedShaAssetName = "\(binaryAsset.name.lowercased()).sha256"
+            let shaAsset = release.assets.first(where: {
+                $0.name.lowercased() == expectedShaAssetName
+            }) ?? release.assets.first(where: {
+                let n = $0.name.lowercased()
+                return n.hasSuffix(".sha256") || n == "checksums.txt" || n == "sha256sums.txt"
+            })
+            guard let shaAsset, let shaURL = URL(string: shaAsset.browser_download_url) else {
+                fputs("Error: Release \(release.tag_name) is missing a required SHA-256 checksum asset. Aborting update.\n", stderr)
                 return 1
             }
 
-            // Optional SHA-256 verification if checksum asset exists
-            if let shaAsset = release.assets.first(where: {
-                $0.name.lowercased().hasSuffix(".sha256") || $0.name.lowercased() == "checksums.txt"
-            }), let shaURL = URL(string: shaAsset.browser_download_url) {
-                if let (shaData, shaResp) = try? await URLSession.shared.data(from: shaURL),
-                   (shaResp as? HTTPURLResponse)?.statusCode == 200,
-                   let shaText = String(data: shaData, encoding: .utf8) {
-                    let expected = extractExpectedSHA256(from: shaText, assetName: binaryAsset.name)
-                    if let expected {
-                        let actual = SHA256.hash(data: binData).map { String(format: "%02x", $0) }.joined()
-                        guard actual.lowercased() == expected.lowercased() else {
-                            fputs("Error: SHA-256 checksum mismatch! Aborting update.\n", stderr)
-                            return 1
-                        }
-                        print("SHA-256 checksum verified ✓")
-                    }
-                }
+            guard downloadURL.scheme?.lowercased() == "https", shaURL.scheme?.lowercased() == "https" else {
+                fputs("Error: Refusing non-HTTPS release asset URL. Aborting update.\n", stderr)
+                return 1
             }
+
+            print("Downloading \(binaryAsset.name)...")
+            var binRequest = URLRequest(url: downloadURL)
+            binRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
+            binRequest.timeoutInterval = 60
+            let (binData, binResp) = try await URLSession.shared.data(for: binRequest)
+            guard let binHTTP = binResp as? HTTPURLResponse, binHTTP.statusCode == 200 else {
+                let code = (binResp as? HTTPURLResponse)?.statusCode ?? -1
+                fputs("Error: Download failed with HTTP \(code).\n", stderr)
+                return 1
+            }
+
+            print("Verifying SHA-256 checksum (\(shaAsset.name))...")
+            var shaRequest = URLRequest(url: shaURL)
+            shaRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
+            shaRequest.timeoutInterval = 15
+            let (shaData, shaResp) = try await URLSession.shared.data(for: shaRequest)
+            guard let shaHTTP = shaResp as? HTTPURLResponse, shaHTTP.statusCode == 200 else {
+                let code = (shaResp as? HTTPURLResponse)?.statusCode ?? -1
+                fputs("Error: Failed to download SHA-256 checksum asset (HTTP \(code)). Aborting update.\n", stderr)
+                return 1
+            }
+            guard let shaText = String(data: shaData, encoding: .utf8) else {
+                fputs("Error: SHA-256 checksum asset is not valid UTF-8. Aborting update.\n", stderr)
+                return 1
+            }
+            guard let expected = extractExpectedSHA256(from: shaText, assetName: binaryAsset.name) else {
+                fputs("Error: Could not parse a valid 64-hex SHA-256 checksum for \(binaryAsset.name). Aborting update.\n", stderr)
+                return 1
+            }
+
+            let actual = SHA256.hash(data: binData).map { String(format: "%02x", $0) }.joined()
+            guard actual == expected else {
+                fputs("Error: SHA-256 checksum mismatch! Expected \(expected), got \(actual). Aborting update.\n", stderr)
+                return 1
+            }
+            print("SHA-256 checksum verified ✓")
 
             let tmpURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("mcl-update-\(UUID().uuidString)")
@@ -110,7 +139,7 @@ enum SelfUpdater {
                     throw error
                 }
             } else {
-                let cmd = "/bin/mv -f \(shellQuote(tmpURL.path)) \(shellQuote(targetPath)) && /bin/chmod 755 \(shellQuote(targetPath))"
+                let cmd = "/bin/mv -f -- \(shellQuote(tmpURL.path)) \(shellQuote(targetPath)) && /bin/chmod 755 -- \(shellQuote(targetPath))"
                 let res = SudoRunner.shared.runPrivilegedShell(
                     cmd,
                     reason: "Administrator privileges required to replace \(targetPath)."
@@ -152,6 +181,21 @@ enum SelfUpdater {
                 return 0
             }
 
+            guard let brewPath = HomebrewService.brewExecutablePath else {
+                fputs("Error: Could not locate Homebrew executable (/opt/homebrew/bin/brew or /usr/local/bin/brew).\n", stderr)
+                return 1
+            }
+
+            let res = await ProcessRunner.run(
+                executable: brewPath,
+                arguments: ["uninstall", "--", brewFormula],
+                environment: ProcessRunner.augmentedEnvironment
+            )
+            if !res.succeeded {
+                fputs("Error: brew uninstall failed:\n\(res.combinedOutput)\n", stderr)
+                return 1
+            }
+
             if hasConfig {
                 do {
                     try fm.removeItem(atPath: configDir)
@@ -160,48 +204,45 @@ enum SelfUpdater {
                 }
             }
 
-            let res = ProcessRunner.runShellSync("brew uninstall \(shellQuote(brewFormula))")
-            if !res.succeeded {
-                fputs("Error: brew uninstall failed:\n\(res.combinedOutput)\n", stderr)
-                return 1
-            }
             print("macCLIner has been uninstalled.")
             return 0
         }
 
         // Standalone binary installation
-        var pathsToRemove: [String] = []
+        var binaryPathsToRemove: [String] = []
         var seen: Set<String> = []
-        func addIfExists(_ path: String) {
+        func addBinaryIfExists(_ path: String) {
             let std = URL(fileURLWithPath: path).standardizedFileURL.path
             guard !std.isEmpty, std != "/", seen.insert(std).inserted else { return }
             if (try? fm.attributesOfItem(atPath: std)) != nil {
-                pathsToRemove.append(std)
+                binaryPathsToRemove.append(std)
             }
         }
 
-        addIfExists(selfProt.rawExecutablePath)
+        addBinaryIfExists(selfProt.rawExecutablePath)
         for candidate in ["/usr/local/bin/mcl", "/opt/homebrew/bin/mcl", "\(homePath)/.local/bin/mcl"] {
             let candURL = URL(fileURLWithPath: candidate)
             if (try? fm.attributesOfItem(atPath: candidate)) != nil {
                 let target = candURL.resolvingSymlinksInPath().standardizedFileURL.path
                 if target == selfProt.resolvedExecutablePath {
-                    addIfExists(candidate)
+                    addBinaryIfExists(candidate)
                 }
             }
         }
-        addIfExists(selfProt.resolvedExecutablePath)
+        addBinaryIfExists(selfProt.resolvedExecutablePath)
+
+        var displayPaths = binaryPathsToRemove
         if hasConfig {
-            addIfExists(configDir)
+            displayPaths.append(configDir)
         }
 
-        guard !pathsToRemove.isEmpty else {
+        guard !displayPaths.isEmpty else {
             print("Nothing to uninstall.")
             return 0
         }
 
         print("The following macCLIner files will be removed:")
-        for p in pathsToRemove {
+        for p in displayPaths {
             print("  - \(abbreviateHome(p))")
         }
         print("")
@@ -215,7 +256,7 @@ enum SelfUpdater {
         }
 
         var privilegedPaths: [String] = []
-        for path in pathsToRemove {
+        for path in binaryPathsToRemove {
             let parentDir = URL(fileURLWithPath: path).deletingLastPathComponent().path
             if fm.isWritableFile(atPath: parentDir) {
                 do {
@@ -231,7 +272,7 @@ enum SelfUpdater {
         if !privilegedPaths.isEmpty {
             let quoted = privilegedPaths.map { shellQuote($0) }.joined(separator: " ")
             let res = SudoRunner.shared.runPrivilegedShell(
-                "/bin/rm -rf \(quoted)",
+                "/bin/rm -rf -- \(quoted)",
                 reason: "Administrator privileges required to remove \(privilegedPaths.joined(separator: ", "))."
             )
             guard res.success else {
@@ -240,34 +281,138 @@ enum SelfUpdater {
             }
         }
 
+        if hasConfig {
+            do {
+                try fm.removeItem(atPath: configDir)
+            } catch {
+                fputs("Warning: Could not remove \(configDir): \(error.localizedDescription)\n", stderr)
+            }
+        }
+
         print("macCLIner has been uninstalled.")
         return 0
     }
 
-    private static func isNewer(latest: String, current: String) -> Bool {
-        let l = latest.split(separator: ".").compactMap { Int($0) }
-        let c = current.split(separator: ".").compactMap { Int($0) }
-        let count = max(l.count, c.count)
-        for i in 0..<count {
-            let lv = i < l.count ? l[i] : 0
-            let cv = i < c.count ? c[i] : 0
-            if lv != cv { return lv > cv }
-        }
-        return false
+    private struct SemVer: Sendable {
+        let core: [Int]
+        let preRelease: [String]
     }
 
-    private static func extractExpectedSHA256(from text: String, assetName: String) -> String? {
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-            if parts.count == 1 && parts[0].count == 64 {
-                return parts[0]
+    private static func stripLeadingV(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return String(trimmed.dropFirst())
+        }
+        return trimmed
+    }
+
+    private static func parseSemVer(_ raw: String) -> SemVer? {
+        var s = stripLeadingV(raw)
+        // Strip SemVer build metadata (+...)
+        if let plusIdx = s.firstIndex(of: "+") {
+            s = String(s[..<plusIdx])
+        }
+        guard !s.isEmpty else { return nil }
+
+        let coreString: String
+        let preRelease: [String]
+        if let dashIdx = s.firstIndex(of: "-") {
+            coreString = String(s[..<dashIdx])
+            let prePart = String(s[s.index(after: dashIdx)...])
+            guard !prePart.isEmpty else { return nil }
+            let ids = prePart.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            guard !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty }) else { return nil }
+            preRelease = ids
+        } else {
+            coreString = s
+            preRelease = []
+        }
+
+        let coreParts = coreString.split(separator: ".", omittingEmptySubsequences: false)
+        guard !coreParts.isEmpty else { return nil }
+        var core: [Int] = []
+        core.reserveCapacity(coreParts.count)
+        for part in coreParts {
+            guard !part.isEmpty,
+                  part.unicodeScalars.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  let num = Int(part) else {
+                return nil
             }
-            if parts.count >= 2 && parts[0].count == 64 {
-                let file = parts.last?.trimmingCharacters(in: CharacterSet(charactersIn: "*")) ?? ""
+            core.append(num)
+        }
+        return SemVer(core: core, preRelease: preRelease)
+    }
+
+    static func isNewer(latest: String, current: String) -> Bool {
+        guard let l = parseSemVer(latest), let c = parseSemVer(current) else {
+            return false
+        }
+
+        let coreCount = max(l.core.count, c.core.count)
+        for i in 0..<coreCount {
+            let lv = i < l.core.count ? l.core[i] : 0
+            let cv = i < c.core.count ? c.core[i] : 0
+            if lv != cv { return lv > cv }
+        }
+
+        // Core versions are equal: compare pre-release per SemVer 2.0.0 §11.3–11.4
+        if l.preRelease.isEmpty && c.preRelease.isEmpty {
+            return false
+        }
+        // Stable release (no pre-release) has higher precedence than a pre-release
+        if l.preRelease.isEmpty {
+            return true
+        }
+        if c.preRelease.isEmpty {
+            return false
+        }
+
+        let preCount = min(l.preRelease.count, c.preRelease.count)
+        for i in 0..<preCount {
+            let li = l.preRelease[i]
+            let ci = c.preRelease[i]
+            if li == ci { continue }
+
+            let lIsNum = li.unicodeScalars.allSatisfy { $0 >= "0" && $0 <= "9" }
+            let cIsNum = ci.unicodeScalars.allSatisfy { $0 >= "0" && $0 <= "9" }
+            if lIsNum, cIsNum, let lNum = Int(li), let cNum = Int(ci) {
+                if lNum != cNum { return lNum > cNum }
+            } else if lIsNum != cIsNum {
+                // Numeric identifiers always have lower precedence than non-numeric identifiers
+                return !lIsNum
+            } else {
+                return li > ci
+            }
+        }
+        return l.preRelease.count > c.preRelease.count
+    }
+
+    static func isValidSHA256Hex(_ value: String) -> Bool {
+        guard value.count == 64 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "0" && scalar <= "9")
+                || (scalar >= "a" && scalar <= "f")
+                || (scalar >= "A" && scalar <= "F")
+        }
+    }
+
+    static func extractExpectedSHA256(from text: String, assetName: String) -> String? {
+        let nonEmptyLines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !nonEmptyLines.isEmpty else { return nil }
+
+        for line in nonEmptyLines {
+            let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+            if parts.count == 1 && nonEmptyLines.count == 1 && isValidSHA256Hex(parts[0]) {
+                return parts[0].lowercased()
+            }
+            if parts.count >= 2 && isValidSHA256Hex(parts[0]) {
+                let rawFile = parts.dropFirst().joined(separator: " ")
+                let file = rawFile.hasPrefix("*") ? String(rawFile.dropFirst()) : rawFile
                 if file == assetName || file.hasSuffix("/\(assetName)") {
-                    return parts[0]
+                    return parts[0].lowercased()
                 }
             }
         }

@@ -1,10 +1,16 @@
 import Foundation
+import Darwin
 import MclCore
 import MclTUI
 
 @main
 struct MclCLI {
     static func main() async {
+        if geteuid() == 0 {
+            fputs("Error: Refusing to run macCLIner (mcl) as root (euid 0).\nRun mcl as your normal user; it automatically elevates via sudo only when needed.\n", stderr)
+            exit(1)
+        }
+
         let args = Array(CommandLine.arguments.dropFirst())
         let commandsList = """
           mcl             Launch interactive TUI
