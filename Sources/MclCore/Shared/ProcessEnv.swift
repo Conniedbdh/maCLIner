@@ -100,13 +100,13 @@ public enum ProcessRunner {
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
             group.leave()
         }
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errBox.data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
             group.leave()
         }
 
@@ -134,17 +134,6 @@ public enum ProcessRunner {
                 currentDirectory: currentDirectory
             )
         }.value
-    }
-
-    public static func runShell(
-        _ command: String,
-        environment: [String: String]? = nil
-    ) async -> ProcessResult {
-        await run(
-            executable: "/bin/sh",
-            arguments: ["-c", command],
-            environment: environment ?? systemEnvironment
-        )
     }
 
     public static func runShellSync(

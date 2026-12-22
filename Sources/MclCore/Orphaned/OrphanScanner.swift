@@ -7,13 +7,34 @@ public struct OrphanItem: Identifiable, Hashable, Sendable {
     public let category: AppFileCategory
     public let size: Int64
     public let isProtected: Bool
+    public let isSelfProtected: Bool
+    public let matchReason: String?
 
-    public init(url: URL, size: Int64, isProtected: Bool = false, displayName: String? = nil) {
+    public init(
+        url: URL,
+        size: Int64,
+        isProtected: Bool = false,
+        isSelfProtected: Bool = false,
+        displayName: String? = nil,
+        matchReason: String? = nil
+    ) {
         self.url = url
         self.name = displayName ?? url.lastPathComponent
         self.category = AppFileCategory.categorize(url)
         self.size = size
         self.isProtected = isProtected
+        self.isSelfProtected = isSelfProtected
+        self.matchReason = matchReason
+    }
+}
+
+public struct InstalledCLIIndex: Sendable {
+    public let exactNames: Set<String>
+    public let longFormattedNames: Set<String>
+
+    public init(exactNames: Set<String>, longFormattedNames: Set<String>) {
+        self.exactNames = exactNames
+        self.longFormattedNames = longFormattedNames
     }
 }
 
@@ -119,19 +140,16 @@ public final class OrphanScanner: Sendable {
         let companyVendorTokens: [String]
     }
 
-    private struct InstalledCLIIndex: Sendable {
-        let exactNames: Set<String>
-        let longFormattedNames: Set<String>
-    }
-
     private let sensitivity: SearchSensitivityLevel
     private let locations: Locations
     private let cachedApps: [CachedAppId]
+    private let installedTeamIds: Set<String>
+    private let installedGroupEntitlements: Set<String>
     private let cachedSteamGames: [CachedSteamGame]
     private let systemNames: Set<String>
     private let cliIndex: InstalledCLIIndex
     private let hasGoogleInstalled: Bool
-    private let conditions: [AppCondition]
+    private let activeConditions: [AppCondition]
 
     public init(
         installedApps: [AppInfo],
@@ -139,11 +157,12 @@ public final class OrphanScanner: Sendable {
         sensitivity: SearchSensitivityLevel? = nil,
         utilitiesApps: [AppInfo]? = nil,
         steamGames: [SteamGameInfo]? = nil,
-        mdfindAppPaths: [String]? = nil
+        mdfindAppPaths: [String]? = nil,
+        systemNames: Set<String>? = nil,
+        cliIndex: InstalledCLIIndex? = nil
     ) {
         self.sensitivity = sensitivity ?? ConfigStore.shared.current.searchSensitivity
         self.locations = locations
-        self.conditions = SearchConditions.appConditions()
 
         let referenceUtilities = utilitiesApps ?? AppScanner.scanReferenceApps()
         let discoveredMDfindPaths = mdfindAppPaths ?? AppScanner.discoverMDfindAppPaths()
@@ -167,14 +186,16 @@ public final class OrphanScanner: Sendable {
             }
         }
 
-        let mdfindPathSet = Set(mdfindApps.map { $0.path.standardizedFileURL.path.lowercased() })
+        let referencePathSet = Set(
+            (referenceUtilities + mdfindApps).map { $0.path.standardizedFileURL.path.lowercased() }
+        )
         let allKnownApps = installedApps + referenceUtilities + mdfindApps
 
-        self.cachedApps = allKnownApps.map { app in
+        let builtCachedApps: [CachedAppId] = allKnownApps.map { app in
             let rawBundle = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             var rawEntitlements = app.entitlements
             let appPathLower = app.path.standardizedFileURL.path.lowercased()
-            if !mdfindPathSet.contains(appPathLower) {
+            if !referencePathSet.contains(appPathLower) {
                 let embeddedIds = AppScanner.extractEmbeddedBundleIdentifiers(in: app.path)
                 if !embeddedIds.isEmpty {
                     rawEntitlements.append(contentsOf: embeddedIds)
@@ -195,20 +216,40 @@ public final class OrphanScanner: Sendable {
                 formattedEntitlements: formattedEnts
             )
         }
+        self.cachedApps = builtCachedApps
+        self.activeConditions = SearchConditions.appConditions().filter { cond in
+            builtCachedApps.contains { app in
+                cond.matches(bundleIdentifier: app.rawBundleId, formattedBundleId: app.formattedBundleId)
+            }
+        }
+
+        var teamIds = Set<String>()
+        var groupEnts = Set<String>()
+        for app in allKnownApps {
+            if let t = app.teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                teamIds.insert(t.uppercased())
+            }
+            for ent in app.entitlements {
+                let clean = ent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !clean.isEmpty { groupEnts.insert(clean) }
+            }
+        }
+        self.installedTeamIds = teamIds
+        self.installedGroupEntitlements = groupEnts
 
         let resolvedSteamGames = steamGames ?? SteamLibraryScanner.discoverInstalledGames()
         self.cachedSteamGames = resolvedSteamGames.map { Self.buildCachedSteamGame($0) }
 
         self.hasGoogleInstalled = allKnownApps.contains { $0.bundleIdentifier.lowercased().contains("com.google.") }
             || FileManager.default.fileExists(atPath: "\(homePath)/Library/Application Support/Google")
-        self.systemNames = Self.buildSystemNames()
-        self.cliIndex = Self.buildCLIIndex()
+        self.systemNames = systemNames ?? Self.buildSystemNames()
+        self.cliIndex = cliIndex ?? Self.buildCLIIndex()
     }
 
     public func scan() async -> [OrphanItem] {
-        let candidates: [(url: URL, displayName: String?)] = await Task.detached(priority: .userInitiated) {
+        let candidates: [(url: URL, displayName: String?, reason: String)] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            var found: [(url: URL, displayName: String?)] = []
+            var found: [(url: URL, displayName: String?, reason: String)] = []
 
             for loc in self.locations.reverse.paths where fm.fileExists(atPath: loc) {
                 if Task.isCancelled { break }
@@ -216,9 +257,10 @@ public final class OrphanScanner: Sendable {
                 for entry in entries {
                     if Task.isCancelled { break }
                     let url = URL(fileURLWithPath: loc).appendingPathComponent(entry).standardizedFileURL
-                    if self.shouldSkipCandidate(name: entry, url: url) { continue }
-                    let displayName = self.resolvedDisplayName(entry: entry, url: url)
-                    found.append((url: url, displayName: displayName))
+                    let resolvedUUID = self.resolveUUIDContainerId(entry: entry, url: url)
+                    guard let reason = self.orphanMatchReason(name: entry, url: url, preResolvedUUIDId: resolvedUUID) else { continue }
+                    let displayName = resolvedUUID.map { "\($0) [UUID]" }
+                    found.append((url: url, displayName: displayName, reason: reason))
                 }
             }
             return found
@@ -228,55 +270,139 @@ public final class OrphanScanner: Sendable {
             if Task.isCancelled { return nil }
             let size = totalSizeOnDisk(for: candidate.url)
             let prot = !TrashManager.shared.isSafeToDelete(candidate.url.path)
-            return OrphanItem(url: candidate.url, size: size, isProtected: prot, displayName: candidate.displayName)
+            let selfProt = prot && SelfProtection.shared.isProtectedPath(candidate.url.path)
+            return OrphanItem(
+                url: candidate.url,
+                size: size,
+                isProtected: prot,
+                isSelfProtected: selfProt,
+                displayName: candidate.displayName,
+                matchReason: candidate.reason
+            )
         }
 
         return sized.compactMap { $0 }.sorted { $0.size > $1.size }
     }
 
-    private func resolvedDisplayName(entry: String, url: URL) -> String? {
+    private func resolveUUIDContainerId(entry: String, url: URL) -> String? {
         guard url.deletingLastPathComponent().lastPathComponent == "Containers",
               isUUIDFormatted(entry.pearFormat()) else {
             return nil
         }
         let resolved = url.containerNameByUUID()
-        return resolved != entry ? "\(resolved) [UUID]" : nil
+        return (resolved != entry && !resolved.isEmpty) ? resolved : nil
+    }
+
+    /// Parses a leading 10-character uppercase ASCII Apple TeamID prefix (`[A-Z0-9]{10}.<rest>`).
+    public static func splitTeamIdPrefix(_ name: String) -> (teamId: String, remainder: String)? {
+        guard let dotIdx = name.firstIndex(of: ".") else { return nil }
+        let prefix = String(name[..<dotIdx])
+        guard prefix.count == 10 else { return nil }
+        let isValidTeamId = prefix.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x41 && scalar.value <= 0x5A) // A-Z
+                || (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
+        }
+        guard isValidTeamId else { return nil }
+        let remainder = String(name[name.index(after: dotIdx)...])
+        guard !remainder.isEmpty else { return nil }
+        return (prefix, remainder)
     }
 
     public func shouldSkipCandidate(name: String, url: URL) -> Bool {
-        let normPath = url.standardizedFileURL.path.pearFormat()
-        if normPath.contains("dsstore") || normPath.contains("daemonnameoridentifierhere") {
-            return true
+        orphanMatchReason(name: name, url: url, preResolvedUUIDId: nil) == nil
+    }
+
+    /// Returns a concise reason string if `url` is an orphaned candidate, or `nil` if it should be skipped.
+    public func orphanMatchReason(name: String, url: URL) -> String? {
+        orphanMatchReason(name: name, url: url, preResolvedUUIDId: nil)
+    }
+
+    private func orphanMatchReason(name: String, url: URL, preResolvedUUIDId: String?) -> String? {
+        let lowerName = name.lowercased()
+        if lowerName == ".ds_store" || lowerName.contains("daemonnameoridentifierhere") {
+            return nil
         }
-        if SelfProtection.shared.isProtectedPath(url.path) { return true }
+        if SelfProtection.shared.isProtectedPath(url.path) { return nil }
         if AppPathsFetcher.isProtectedCLIDotdirPath(url.path)
-            || AppPathsFetcher.protectedCLIDotdirs.contains(name.lowercased()) {
-            return true
+            || AppPathsFetcher.protectedCLIDotdirs.contains(lowerName) {
+            return nil
         }
-        if isSwiftDataDefaultStore(name: name, url: url) { return true }
+        if isSwiftDataDefaultStore(name: name, url: url) { return nil }
+
+        let parentName = url.deletingLastPathComponent().lastPathComponent
+
+        // Dedicated Group Containers handling:
+        // - Hard-ignore any `*.apple.*` / `apple.*` containers
+        // - For `<TeamID>.<rest>` ([A-Z0-9]{10}): require TeamID absent from installed apps AND full name absent from application-groups
+        // - For non-TeamID names (e.g. `group.com.vendor.app`): check full name in application-groups AND strip `group.` for standard matching
+        if parentName == "Group Containers" {
+            let lower = name.lowercased()
+            if lower.hasPrefix(".")
+                || lower.contains(".apple.")
+                || lower.hasPrefix("apple.")
+                || lower.hasPrefix("com.apple.")
+                || lower.hasPrefix("group.com.apple.")
+                || lower.hasPrefix("systemgroup.") {
+                return nil
+            }
+            if SelfProtection.shared.isProtectedIdentifier(name) { return nil }
+            if installedGroupEntitlements.contains(lower) { return nil }
+
+            if let split = Self.splitTeamIdPrefix(name) {
+                if installedTeamIds.contains(split.teamId) { return nil }
+                if isMatchesAnyKnownSource(effectiveName: split.remainder, url: url) { return nil }
+                return "unmatched TeamID"
+            }
+
+            let remainder: String
+            if lower.hasPrefix("group.") {
+                remainder = String(name.dropFirst("group.".count))
+            } else {
+                remainder = name
+            }
+            guard !remainder.isEmpty else { return nil }
+            if isMatchesAnyKnownSource(effectiveName: name, url: url)
+                || (remainder != name && isMatchesAnyKnownSource(effectiveName: remainder, url: url)) {
+                return nil
+            }
+            return "unmatched group"
+        }
 
         // Resolve UUID-named macOS Containers via `.com.apple.containermanagerd.metadata.plist`
         let effectiveName: String
+        let isUUIDContainer: Bool
         let rawNormName = name.pearFormat()
         if isUUIDFormatted(rawNormName) {
-            if url.deletingLastPathComponent().lastPathComponent == "Containers" {
-                let resolvedId = url.containerNameByUUID()
+            if parentName == "Containers" {
+                let resolvedId = preResolvedUUIDId ?? url.containerNameByUUID()
                 if resolvedId == name || resolvedId.isEmpty {
-                    return true
+                    return nil
                 }
                 effectiveName = resolvedId
+                isUUIDContainer = true
             } else {
-                return true
+                return nil
             }
         } else {
             effectiveName = name
+            isUUIDContainer = false
         }
 
-        if SelfProtection.shared.isProtectedIdentifier(effectiveName) { return true }
+        if SelfProtection.shared.isProtectedIdentifier(effectiveName) { return nil }
+        if isMatchesAnyKnownSource(effectiveName: effectiveName, url: url) { return nil }
+
+        return isUUIDContainer ? "unmatched UUID" : "no installed app"
+    }
+
+    private func isMatchesAnyKnownSource(effectiveName: String, url: URL) -> Bool {
         if isSystemOrNativeMacOS(name: effectiveName) { return true }
 
         let normName = effectiveName.pearFormat()
-        if SearchConditions.skipReverse.contains(where: { normName.contains($0) })
+        let stem = itemStem(for: effectiveName)
+        let fStem = stem.pearFormat()
+        if SearchConditions.skipReverseExact.contains(stem)
+            || SearchConditions.skipReverseExact.contains(fStem)
+            || SearchConditions.skipReverse.contains(where: { normName.contains($0) })
             || isRelatedToInstalledApp(name: effectiveName, url: url)
             || isRelatedToInstalledSteamGame(name: effectiveName, url: url)
             || isExcludedByConditions(url: url, normalizedName: normName)
@@ -553,13 +679,9 @@ public final class OrphanScanner: Sendable {
     }
 
     private func isExcludedByConditions(url: URL, normalizedName: String) -> Bool {
+        guard !activeConditions.isEmpty else { return false }
         let stdPath = url.standardizedFileURL.path
-        for cond in conditions {
-            guard cachedApps.contains(where: {
-                cond.matches(bundleIdentifier: $0.rawBundleId, formattedBundleId: $0.formattedBundleId)
-            }) else {
-                continue
-            }
+        for cond in activeConditions {
             if cond.include.contains(where: { normalizedName.contains($0) }) { return true }
             if cond.includeForcePaths.contains(where: { stdPath == $0 || stdPath.hasPrefix($0 + "/") }) { return true }
         }
@@ -570,7 +692,7 @@ public final class OrphanScanner: Sendable {
         s.count == 32 && s.allSatisfy { $0.isHexDigit }
     }
 
-    private static func buildSystemNames() -> Set<String> {
+    public static func buildSystemNames() -> Set<String> {
         var names = Set<String>()
         let fm = FileManager.default
         for dir in ["/System/Applications", "/System/Applications/Utilities"] {
@@ -588,7 +710,7 @@ public final class OrphanScanner: Sendable {
         return names
     }
 
-    private static func buildCLIIndex() -> InstalledCLIIndex {
+    public static func buildCLIIndex() -> InstalledCLIIndex {
         var exact = Set<String>()
         var long = Set<String>()
         let fm = FileManager.default

@@ -169,9 +169,14 @@ public final class Terminal: SudoTTYDelegate, @unchecked Sendable {
             var offset = 0
             while remaining > 0 {
                 let written = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), remaining)
-                if written <= 0 { break }
-                offset += written
-                remaining -= written
+                if written > 0 {
+                    offset += written
+                    remaining -= written
+                } else if written < 0 && (errno == EINTR || errno == EAGAIN) {
+                    continue
+                } else {
+                    break
+                }
             }
         }
     }

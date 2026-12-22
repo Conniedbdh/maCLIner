@@ -11,8 +11,13 @@ public enum KeyEvent: Equatable, Sendable {
     case tab
     case backTab
     case escape
+    case ctrlC
     case backspace
     case delete
+    case pageUp
+    case pageDown
+    case home
+    case end
     case char(Character)
 }
 
@@ -31,6 +36,7 @@ public enum InputReader {
         }
 
         switch first {
+        case 0x03: return .ctrlC
         case 0x09: return .tab
         case 0x0D, 0x0A: return .enter
         case 0x20: return .space
@@ -92,6 +98,8 @@ public enum InputReader {
             case UInt8(ascii: "B"): return .down
             case UInt8(ascii: "C"): return .right
             case UInt8(ascii: "D"): return .left
+            case UInt8(ascii: "H"): return .home
+            case UInt8(ascii: "F"): return .end
             case UInt8(ascii: "Z"): return .backTab
             case 0x30...0x3F:
                 // Drain full CSI parameter sequence so unhandled keys don't leak trailing bytes
@@ -103,10 +111,20 @@ public enum InputReader {
                     }
                     if seq.count > 12 { break }
                 }
-                if seq == [UInt8(ascii: "3"), UInt8(ascii: "~")] {
+                switch seq {
+                case [UInt8(ascii: "1"), UInt8(ascii: "~")], [UInt8(ascii: "7"), UInt8(ascii: "~")]:
+                    return .home
+                case [UInt8(ascii: "3"), UInt8(ascii: "~")]:
                     return .delete
+                case [UInt8(ascii: "4"), UInt8(ascii: "~")], [UInt8(ascii: "8"), UInt8(ascii: "~")]:
+                    return .end
+                case [UInt8(ascii: "5"), UInt8(ascii: "~")]:
+                    return .pageUp
+                case [UInt8(ascii: "6"), UInt8(ascii: "~")]:
+                    return .pageDown
+                default:
+                    return nil
                 }
-                return nil
             default:
                 return nil
             }
@@ -117,6 +135,8 @@ public enum InputReader {
             case UInt8(ascii: "B"): return .down
             case UInt8(ascii: "C"): return .right
             case UInt8(ascii: "D"): return .left
+            case UInt8(ascii: "H"): return .home
+            case UInt8(ascii: "F"): return .end
             default: return nil
             }
         }

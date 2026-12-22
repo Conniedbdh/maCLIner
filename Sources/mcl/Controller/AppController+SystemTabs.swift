@@ -5,18 +5,44 @@ import MclTUI
 extension AppController {
     // MARK: - Orphaned
 
-    func loadOrphans(force: Bool) async {
-        guard !state.orphansLoading else { return }
+    func startOrphansLoad(force: Bool) {
+        if state.orphansLoading && !force { return }
         state.orphansLoading = true
-        if !state.appsLoaded {
-            state.apps = await AppScanner.scanApps()
-            state.appsLoaded = true
+        scans.run(.orphans) { [weak self] isCurrent in
+            guard let self else { return }
+            if force {
+                await SystemInventoryCache.shared.invalidateUserInventory()
+                await self.loadApps(force: true)
+            } else if !self.state.appsLoaded {
+                if self.state.appsLoading { await self.scans.wait(.apps) } else { await self.loadApps(force: false) }
+            }
+            guard isCurrent() else { return }
+            let appsSnapshot = self.state.apps
+            let steamGames = await SystemInventoryCache.shared.steamGames()
+            let mdfindPaths = await SystemInventoryCache.shared.mdfindAppPaths()
+            let sysNames = await SystemInventoryCache.shared.systemNames()
+            let cliIdx = await SystemInventoryCache.shared.cliIndex()
+            guard isCurrent() else { return }
+            let scanned: [OrphanItem] = await Task.detached(priority: .userInitiated) {
+                await OrphanScanner(
+                    installedApps: appsSnapshot,
+                    steamGames: steamGames,
+                    mdfindAppPaths: mdfindPaths,
+                    systemNames: sysNames,
+                    cliIndex: cliIdx
+                ).scan()
+            }.value
+            guard isCurrent() else { return }
+            self.state.orphans = scanned
+            self.state.orphansLoaded = true
+            self.state.orphansLoading = false
+            self.clampCursor(for: .orphaned, count: self.state.activeTab == .orphaned ? self.currentVisibleRowCount() : self.state.orphans.count)
         }
-        let scanner = OrphanScanner(installedApps: state.apps)
-        state.orphans = await scanner.scan()
-        state.orphansLoaded = true
-        state.orphansLoading = false
-        clampCursor(for: .orphaned, count: state.activeTab == .orphaned ? currentVisibleRowCount() : state.orphans.count)
+    }
+
+    func loadOrphans(force: Bool) async {
+        startOrphansLoad(force: force)
+        await scans.wait(.orphans)
     }
 
     func toggleOrphanedSelectionAtCursor() {
@@ -53,12 +79,18 @@ extension AppController {
                     preCommand: preCmd
                 )
                 self.redrawIfNeeded()
-                if res.success {
-                    let deletedIds = Set(targets.map(\.id))
-                    self.state.orphans.removeAll { deletedIds.contains($0.id) }
-                    self.state.selectedOrphanIds.removeAll()
+                let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
+                if !trashedKeys.isEmpty {
+                    self.state.orphans.removeAll { trashedKeys.contains($0.url.standardizedFileURL.path.lowercased()) }
+                    self.state.selectedOrphanIds = self.state.selectedOrphanIds.filter { id in
+                        self.state.orphans.contains(where: { $0.id == id })
+                    }
                     self.clampCursor(for: .orphaned, count: self.currentVisibleRowCount())
+                }
+                if res.success {
                     self.state.setStatus("Moved \(res.trashedCount) orphaned item(s) to Trash ✓")
+                } else if res.trashedCount > 0 {
+                    self.state.setStatus("Moved \(res.trashedCount)/\(targets.count) item(s); failed: \(res.error ?? "Trash failed")", isError: true)
                 } else {
                     self.state.setStatus(res.error ?? "Trash failed", isError: true)
                 }
@@ -77,22 +109,26 @@ extension AppController {
         return []
     }
 
-    func buildOrphanedRenderData(sensitivity: String) -> TabRenderData {
-        let list = state.filteredIndices.map { state.orphans[$0] }
-        let totalSize = list.reduce(Int64(0)) { $0 + $1.size }
-        let rows = list.map { item in
-            ListRow(
+    func buildOrphanedRenderData(sensitivity: String, visibleRange: Range<Int>) -> TabRenderData {
+        let indices = state.filteredIndices
+        let totalSize = indices.reduce(Int64(0)) { $0 + state.orphans[$1].size }
+        let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
+            let item = state.orphans[idx]
+            let protBadge = item.isSelfProtected ? "[🔒 self]" : "[🔒 sys]"
+            let dirPart = abbreviateHome(item.url.deletingLastPathComponent().path)
+            let sub = item.matchReason.map { "\(dirPart) · \($0)" } ?? dirPart
+            return ListRow(
                 id: item.id,
                 title: sanitizeDisplayName(item.name),
-                subtitle: sanitizeDisplayName(abbreviateHome(item.url.deletingLastPathComponent().path)),
+                subtitle: sanitizeDisplayName(sub),
                 rightText: formatBytes(item.size),
-                badge: item.isProtected ? "[🔒 self]" : "[\(item.category.shortTag)]",
+                badge: item.isProtected ? protBadge : "[\(item.category.shortTag)]",
                 badgeColor: item.isProtected ? Theme.yellow : Theme.orange,
                 isSelected: state.selectedOrphanIds.contains(item.id),
                 isProtected: item.isProtected
             )
         }
-        let countLabel = state.filterQuery.isEmpty ? "\(list.count) orphaned item(s)" : "\(list.count)/\(state.orphans.count) orphaned item(s)"
+        let countLabel = state.filterQuery.isEmpty ? "\(indices.count) orphaned item(s)" : "\(indices.count)/\(state.orphans.count) orphaned item(s)"
         return TabRenderData(
             leftInfo: "\(countLabel) · Mode: \(sensitivity)",
             rightInfo: "Reclaimable: \(formatBytes(totalSize))",
@@ -110,26 +146,41 @@ extension AppController {
 
     // MARK: - Plugins
 
-    func loadPlugins(force: Bool) async {
-        guard !state.pluginsLoading else { return }
+    func startPluginsLoad(force: Bool) {
+        if state.pluginsLoading && !force { return }
         state.pluginsLoading = true
-        state.plugins = await PluginScanner.scan()
-        state.pluginsLoaded = true
-        state.pluginsLoading = false
-        clampCursor(for: .plugins, count: state.plugins.count)
+        scans.run(.plugins) { [weak self] isCurrent in
+            let scanned = await PluginScanner.scan()
+            guard let self, isCurrent() else { return }
+            self.state.plugins = scanned
+            self.state.pluginsLoaded = true
+            self.state.pluginsLoading = false
+            self.clampCursor(for: .plugins, count: self.state.activeTab == .plugins ? self.currentVisibleRowCount() : self.state.plugins.count)
+        }
+    }
+
+    func loadPlugins(force: Bool) async {
+        startPluginsLoad(force: force)
+        await scans.wait(.plugins)
     }
 
     func togglePluginsSelectionAtCursor() {
         let list = state.plugins
-        guard list.indices.contains(state.currentCursor) else { return }
-        let item = list[state.currentCursor]
+        guard let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
+              list.indices.contains(idx) else { return }
+        let item = list[idx]
         if item.isProtected { state.setStatus("Protected plugin", isError: true); return }
         toggleSet(&state.selectedPluginIds, id: item.id)
     }
 
     func togglePluginsSelectAll() {
-        let safeIds = Set(state.plugins.filter { !$0.isProtected }.map(\.id))
-        state.selectedPluginIds = state.selectedPluginIds == safeIds ? [] : safeIds
+        let visible = state.filteredIndices.map { state.plugins[$0] }
+        let safeIds = Set(visible.filter { !$0.isProtected }.map(\.id))
+        if !safeIds.isEmpty && safeIds.isSubset(of: state.selectedPluginIds) {
+            state.selectedPluginIds.subtract(safeIds)
+        } else {
+            state.selectedPluginIds.formUnion(safeIds)
+        }
     }
 
     func handlePluginsDeleteAction() {
@@ -141,12 +192,20 @@ extension AppController {
             await self.runBusy("Moving plugins to Trash...") {
                 let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Plugins")
                 self.redrawIfNeeded()
+                let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
+                if !trashedKeys.isEmpty {
+                    self.state.plugins.removeAll {
+                        trashedKeys.contains(URL(fileURLWithPath: $0.path).standardizedFileURL.path.lowercased())
+                    }
+                    self.state.selectedPluginIds = self.state.selectedPluginIds.filter { id in
+                        self.state.plugins.contains(where: { $0.id == id })
+                    }
+                    self.clampCursor(for: .plugins, count: self.currentVisibleRowCount())
+                }
                 if res.success {
-                    let ids = Set(targets.map(\.id))
-                    self.state.plugins.removeAll { ids.contains($0.id) }
-                    self.state.selectedPluginIds.removeAll()
-                    self.clampCursor(for: .plugins, count: self.state.plugins.count)
                     self.state.setStatus("Moved \(res.trashedCount) plugin(s) to Trash ✓")
+                } else if res.trashedCount > 0 {
+                    self.state.setStatus("Moved \(res.trashedCount)/\(targets.count) plugin(s); failed: \(res.error ?? "Failed")", isError: true)
                 } else {
                     self.state.setStatus(res.error ?? "Failed", isError: true)
                 }
@@ -158,36 +217,41 @@ extension AppController {
         let list = state.plugins
         let selected = list.filter { state.selectedPluginIds.contains($0.id) && !$0.isProtected }
         if !selected.isEmpty { return selected }
-        if list.indices.contains(state.currentCursor), !list[state.currentCursor].isProtected {
-            return [list[state.currentCursor]]
+        if let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
+           list.indices.contains(idx), !list[idx].isProtected {
+            return [list[idx]]
         }
         return []
     }
 
-    func buildPluginsRenderData() -> TabRenderData {
-        let list = state.plugins
-        let totalSize = list.reduce(Int64(0)) { $0 + $1.size }
-        let rows = list.map { item in
-            ListRow(
+    func buildPluginsRenderData(visibleRange: Range<Int>) -> TabRenderData {
+        let indices = state.filteredIndices
+        let totalSize = indices.reduce(Int64(0)) { $0 + state.plugins[$1].size }
+        let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
+            let item = state.plugins[idx]
+            let protBadge = item.isSelfProtected ? "[🔒 self]" : "[🔒 sys]"
+            return ListRow(
                 id: item.id,
                 title: sanitizeDisplayName(item.name),
                 subtitle: sanitizeDisplayName(abbreviateHome(item.path)),
                 rightText: formatBytes(item.size),
-                badge: item.isProtected ? "[🔒 self]" : "[\(sanitizeDisplayName(item.category))]",
+                badge: item.isProtected ? protBadge : "[\(sanitizeDisplayName(item.category))]",
                 badgeColor: item.isProtected ? Theme.yellow : Theme.cyan,
                 isSelected: state.selectedPluginIds.contains(item.id),
                 isProtected: item.isProtected
             )
         }
+        let countLabel = state.filterQuery.isEmpty ? "\(indices.count) plugin(s)" : "\(indices.count)/\(state.plugins.count) plugin(s)"
         return TabRenderData(
-            leftInfo: "\(list.count) plugin(s)",
+            leftInfo: countLabel,
             rightInfo: "Total: \(formatBytes(totalSize))",
             rows: rows,
             isLoading: state.pluginsLoading,
             loadingMsg: "Scanning macOS plugins (Audio, QuickLook, Fonts, PrefPanes...)...",
-            emptyMsg: "No third-party plugins found.",
+            emptyMsg: !state.filterQuery.isEmpty ? "Nothing matches filter" : "No third-party plugins found.",
             contextTitle: "Plugins",
             contextualHints: [
+                ControlHint("/", "Filter plugins"),
                 ControlHint("d / Backspace", "Move selected plugin(s) to Trash")
             ]
         )
@@ -195,29 +259,51 @@ extension AppController {
 
     // MARK: - Services
 
-    func loadServices(force: Bool) async {
-        guard !state.servicesLoading else { return }
+    func startServicesLoad(force: Bool) {
+        if state.servicesLoading && !force { return }
         state.servicesLoading = true
-        state.services = await ServiceScanner.scan()
-        state.servicesLoaded = true
-        state.servicesLoading = false
-        clampCursor(for: .services, count: state.services.count)
+        scans.run(.services) { [weak self] isCurrent in
+            let scanned = await ServiceScanner.scan()
+            guard let self, isCurrent() else { return }
+            self.state.services = scanned
+            self.state.servicesLoaded = true
+            self.state.servicesLoading = false
+            self.clampCursor(for: .services, count: self.state.activeTab == .services ? self.currentVisibleRowCount() : self.state.services.count)
+        }
+    }
+
+    func loadServices(force: Bool) async {
+        startServicesLoad(force: force)
+        await scans.wait(.services)
     }
 
     func handleServicesKey(_ key: KeyEvent) async {
         switch key {
         case .char("l"), .char("L"):
             let list = state.services
-            guard list.indices.contains(state.currentCursor) else { return }
-            let svc = list[state.currentCursor]
-            let action = svc.isLoaded ? "Unloading" : "Loading"
-            await runBusy("\(action) \(svc.label)...") {
-                let res = svc.isLoaded
-                    ? await ServiceScanner.unloadService(svc)
-                    : await ServiceScanner.loadService(svc)
-                self.redrawIfNeeded()
-                self.state.setStatus(res.success ? "\(action) succeeded for \(svc.label)" : res.message, isError: !res.success)
-                await self.loadServices(force: true)
+            guard let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
+                  list.indices.contains(idx) else { return }
+            let svc = list[idx]
+            if svc.isLoadStatusUnknown {
+                await runBusy("Toggling \(svc.label)...") {
+                    let res = await ServiceScanner.toggleUnknownService(svc)
+                    self.redrawIfNeeded()
+                    self.state.setStatus(
+                        res.success ? "\(res.actionLabel) succeeded for \(svc.label)" : res.message,
+                        isError: !res.success
+                    )
+                    await self.loadServices(force: true)
+                }
+            } else {
+                let action = svc.isLoaded ? "Unloading" : "Loading"
+                await runBusy("\(action) \(svc.label)...") {
+                    let res = svc.isLoaded
+                        ? await ServiceScanner.unloadService(svc)
+                        : await ServiceScanner.loadService(svc)
+                    self.redrawIfNeeded()
+                    self.state.setStatus(res.success ? "\(action) succeeded for \(svc.label)" : res.message, isError: !res.success)
+                    await self.loadServices(force: true)
+                }
             }
         default:
             break
@@ -226,15 +312,21 @@ extension AppController {
 
     func toggleServicesSelectionAtCursor() {
         let list = state.services
-        guard list.indices.contains(state.currentCursor) else { return }
-        let svc = list[state.currentCursor]
+        guard let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
+              list.indices.contains(idx) else { return }
+        let svc = list[idx]
         if !svc.canRemove { state.setStatus("Service cannot be removed directly", isError: true); return }
         toggleSet(&state.selectedServiceIds, id: svc.id)
     }
 
     func toggleServicesSelectAll() {
-        let safeIds = Set(state.services.filter(\.canRemove).map(\.id))
-        state.selectedServiceIds = state.selectedServiceIds == safeIds ? [] : safeIds
+        let visible = state.filteredIndices.map { state.services[$0] }
+        let safeIds = Set(visible.filter(\.canRemove).map(\.id))
+        if !safeIds.isEmpty && safeIds.isSubset(of: state.selectedServiceIds) {
+            state.selectedServiceIds.subtract(safeIds)
+        } else {
+            state.selectedServiceIds.formUnion(safeIds)
+        }
     }
 
     func handleServicesDeleteAction() {
@@ -265,20 +357,25 @@ extension AppController {
         let list = state.services
         let selected = list.filter { state.selectedServiceIds.contains($0.id) && $0.canRemove }
         if !selected.isEmpty { return selected }
-        if list.indices.contains(state.currentCursor), list[state.currentCursor].canRemove {
-            return [list[state.currentCursor]]
+        if let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
+           list.indices.contains(idx), list[idx].canRemove {
+            return [list[idx]]
         }
         return []
     }
 
-    func buildServicesRenderData() -> TabRenderData {
-        let list = state.services
-        let rows = list.map { svc in
+    func buildServicesRenderData(visibleRange: Range<Int>) -> TabRenderData {
+        let indices = state.filteredIndices
+        let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
+            let svc = state.services[idx]
             let badge: String
             let color: ANSIColor
             if svc.isSelfProtected {
                 badge = "[🔒 self]"
                 color = Theme.yellow
+            } else if svc.type == .loginItem {
+                badge = "[LOGIN]"
+                color = Theme.orange
             } else if svc.isInsideAppBundle {
                 badge = "[APP-EMB]"
                 color = Theme.orange
@@ -297,15 +394,17 @@ extension AppController {
                 isProtected: !svc.canRemove
             )
         }
+        let countLabel = state.filterQuery.isEmpty ? "\(indices.count) service(s)" : "\(indices.count)/\(state.services.count) service(s)"
         return TabRenderData(
-            leftInfo: "\(list.count) service(s)",
+            leftInfo: countLabel,
             rightInfo: "User & Global LaunchServices",
             rows: rows,
             isLoading: state.servicesLoading,
             loadingMsg: "Scanning LaunchAgents, LaunchDaemons & XPC services...",
-            emptyMsg: "No third-party services found.",
+            emptyMsg: !state.filterQuery.isEmpty ? "Nothing matches filter" : "No third-party services found.",
             contextTitle: "Services",
             contextualHints: [
+                ControlHint("/", "Filter services"),
                 ControlHint("l", "Load / unload focused service"),
                 ControlHint("d / Backspace", "Unload & move selected service(s) to Trash")
             ]

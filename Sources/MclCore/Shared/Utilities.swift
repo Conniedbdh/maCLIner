@@ -1,9 +1,7 @@
 import Foundation
 import Darwin
 
-public var homePath: String {
-    FileManager.default.homeDirectoryForCurrentUser.path
-}
+public let homePath: String = FileManager.default.homeDirectoryForCurrentUser.path
 
 public func expandTilde(_ path: String) -> String {
     if path == "~" {
@@ -222,25 +220,70 @@ public func shellQuote(_ value: String) -> String {
 
 public func formatBytes(_ bytes: Int64) -> String {
     if bytes <= 0 { return "0 B" }
-    let formatter = ByteCountFormatter()
-    formatter.allowedUnits = [.useAll]
-    formatter.countStyle = .file
-    return formatter.string(fromByteCount: bytes)
+    if bytes < 1_000 { return "\(bytes) B" }
+    if bytes < 1_000_000 {
+        let kb = (bytes + 500) / 1_000
+        return "\(kb) KB"
+    }
+    if bytes < 1_000_000_000 {
+        let tenths = (bytes + 50_000) / 100_000
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return frac == 0 ? "\(whole) MB" : "\(whole).\(frac) MB"
+    }
+    if bytes < 1_000_000_000_000 {
+        let hundredths = (bytes + 5_000_000) / 10_000_000
+        let whole = hundredths / 100
+        let frac = hundredths % 100
+        if frac == 0 { return "\(whole) GB" }
+        return frac < 10 ? "\(whole).0\(frac) GB" : "\(whole).\(frac) GB"
+    }
+    let hundredths = (bytes / 10_000_000_000)
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac == 0 { return "\(whole) TB" }
+    return frac < 10 ? "\(whole).0\(frac) TB" : "\(whole).\(frac) TB"
 }
 
 public func formatRelativeDate(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyy-MM-dd"
-    return formatter.string(from: date)
+    var t = time_t(date.timeIntervalSince1970)
+    var tm = Darwin.tm()
+    guard localtime_r(&t, &tm) != nil else { return "" }
+    let y = Int(tm.tm_year) + 1900
+    let m = Int(tm.tm_mon) + 1
+    let d = Int(tm.tm_mday)
+    let ms = m < 10 ? "0\(m)" : "\(m)"
+    let ds = d < 10 ? "0\(d)" : "\(d)"
+    return "\(y)-\(ms)-\(ds)"
 }
 
 public extension String {
     /// Strips non-alphanumerics and lowercases for normalized app/path matching (Pearcleaner `pearFormat`).
     func pearFormat() -> String {
+        // Fast single-pass UTF-8 ASCII path (covers ~99.9% of macOS paths & bundle IDs with zero CharacterSet bridging)
+        var asciiBytes: [UInt8] = []
+        asciiBytes.reserveCapacity(self.utf8.count)
+        var isPureASCII = true
+        for b in self.utf8 {
+            if b >= 0x80 {
+                isPureASCII = false
+                break
+            }
+            if (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7A) {
+                asciiBytes.append(b)
+            } else if b >= 0x41 && b <= 0x5A {
+                asciiBytes.append(b &+ 32)
+            }
+        }
+        if isPureASCII {
+            return asciiBytes.isEmpty ? self : String(decoding: asciiBytes, as: UTF8.self)
+        }
+
+        let alnum = CharacterSet.alphanumerics
         var result = ""
         result.reserveCapacity(self.count)
         for scalar in self.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) {
+            if alnum.contains(scalar) {
                 result.unicodeScalars.append(scalar)
             }
         }
@@ -277,136 +320,209 @@ public extension URL {
     }
 }
 
-/// Returns macOS Darwin user cache & temp directories via `getconf` / `NSTemporaryDirectory`.
+/// Checks via `stat`/`lstat` that `path` is a regular file and NOT an evicted iCloud/FileProvider dataless file (`SF_DATALESS`).
+public func regularNonDatalessFileInfo(atPath path: String, followSymlinks: Bool = true) -> (isRegular: Bool, size: Int64) {
+    var st = Darwin.stat()
+    let rc = followSymlinks ? stat(path, &st) : lstat(path, &st)
+    guard rc == 0 else { return (false, 0) }
+    guard (st.st_mode & S_IFMT) == S_IFREG else { return (false, 0) }
+    guard (st.st_flags & UInt32(SF_DATALESS)) == 0 else { return (false, 0) }
+    return (true, Int64(st.st_size))
+}
+
+public func isNonDatalessRegularFile(atPath path: String, followSymlinks: Bool = true) -> Bool {
+    regularNonDatalessFileInfo(atPath: path, followSymlinks: followSymlinks).isRegular
+}
+
+private func darwinConfstrDir(_ name: Int32) -> String? {
+    let needed = confstr(name, nil, 0)
+    guard needed > 1 else { return nil }
+    var buf = [CChar](repeating: 0, count: needed)
+    guard confstr(name, &buf, needed) > 0 else { return nil }
+    let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    guard var path = String(bytes: bytes, encoding: .utf8), !path.isEmpty else { return nil }
+    while path.count > 1 && path.hasSuffix("/") {
+        path.removeLast()
+    }
+    return path
+}
+
+/// Returns macOS Darwin user cache & temp directories via `confstr`, with `temporaryDirectory` fallback.
 public func darwinCacheAndTempDirs() -> (cacheDir: String, tempDir: String) {
-    let tempURL = FileManager.default.temporaryDirectory
-    let tempDir = tempURL.path.hasSuffix("/") ? String(tempURL.path.dropLast()) : tempURL.path
-    let parent = tempURL.deletingLastPathComponent().path
-    let cacheDir = parent + "/C"
+    let fallbackTempURL = FileManager.default.temporaryDirectory
+    let fallbackTemp = fallbackTempURL.path.hasSuffix("/")
+        ? String(fallbackTempURL.path.dropLast())
+        : fallbackTempURL.path
+    let tempDir = darwinConfstrDir(_CS_DARWIN_USER_TEMP_DIR) ?? fallbackTemp
+    let cacheDir = darwinConfstrDir(_CS_DARWIN_USER_CACHE_DIR)
+        ?? (URL(fileURLWithPath: tempDir).deletingLastPathComponent().path + "/C")
     return (cacheDir, tempDir)
 }
 
-/// Lists immediate subdirectories of `~/Library/Application Support` for deeper vendor scanning.
-public func listAppSupportDirectories() -> [String] {
-    let fm = FileManager.default
-    let base = "\(homePath)/Library/Application Support"
-    guard let items = try? fm.contentsOfDirectory(atPath: base) else { return [] }
-    return items.filter { name in
-        guard !name.hasPrefix(".") else { return false }
-        var isDir: ObjCBool = false
-        return fm.fileExists(atPath: "\(base)/\(name)", isDirectory: &isDir) && isDir.boolValue
-    }
+private struct FileInode: Hashable {
+    let dev: dev_t
+    let ino: ino_t
 }
 
-/// Calculates total allocated size on disk (in bytes) for a file or directory, respecting Task cancellation
-/// and deduplicating hardlinked regular files via `fileResourceIdentifierKey`.
+/// Calculates total allocated size on disk (in bytes) for a file or directory via POSIX `fts_open`/`fts_read`,
+/// respecting Task cancellation, skipping `SF_DATALESS` iCloud placeholders, and deduplicating hardlinks.
 public func totalSizeOnDisk(for url: URL, followRootSymlink: Bool = false) -> Int64 {
-    let fileManager = FileManager.default
     let baseURL = url.isFileURL ? url : URL(fileURLWithPath: url.path)
-    let targetURL = followRootSymlink ? baseURL.resolvingSymlinksInPath() : baseURL
+    let targetPath = followRootSymlink ? baseURL.resolvingSymlinksInPath().path : baseURL.path
+    guard !targetPath.isEmpty else { return 0 }
 
-    let resourceKeys: Set<URLResourceKey> = [
-        .isRegularFileKey,
-        .isDirectoryKey,
-        .isSymbolicLinkKey,
-        .linkCountKey,
-        .fileResourceIdentifierKey,
-        .totalFileAllocatedSizeKey,
-        .fileAllocatedSizeKey,
-        .totalFileSizeKey,
-        .fileSizeKey
-    ]
+    var rootStat = Darwin.stat()
+    let statRC = followRootSymlink ? stat(targetPath, &rootStat) : lstat(targetPath, &rootStat)
+    guard statRC == 0 else { return 0 }
 
-    guard let rootValues = try? targetURL.resourceValues(forKeys: resourceKeys) else {
+    let rootType = rootStat.st_mode & S_IFMT
+    if rootType != S_IFDIR {
+        if (rootStat.st_flags & UInt32(SF_DATALESS)) != 0 { return 0 }
+        return rootStat.st_blocks > 0 ? Int64(rootStat.st_blocks) * 512 : Int64(rootStat.st_size)
+    }
+
+    guard let dupPath = strdup(targetPath) else { return 0 }
+    defer { free(dupPath) }
+    var paths: [UnsafeMutablePointer<CChar>?] = [dupPath, nil]
+    guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
         return 0
     }
-
-    if rootValues.isDirectory != true || rootValues.isSymbolicLink == true {
-        return Int64(
-            rootValues.totalFileAllocatedSize
-                ?? rootValues.fileAllocatedSize
-                ?? rootValues.totalFileSize
-                ?? rootValues.fileSize
-                ?? 0
-        )
-    }
-
-    guard let enumerator = fileManager.enumerator(
-        at: targetURL,
-        includingPropertiesForKeys: Array(resourceKeys),
-        options: [],
-        errorHandler: { _, _ in true }
-    ) else {
-        return 0
-    }
+    defer { fts_close(fts) }
 
     var total: Int64 = 0
     var itemCount = 0
-    var seenInodes = Set<NSObject>()
-    for case let fileURL as URL in enumerator {
+    var seenInodes = Set<FileInode>()
+
+    while let ent = fts_read(fts) {
         itemCount += 1
-        if itemCount & 0xFF == 0, Task.isCancelled {
+        if (itemCount & 0xFF) == 0, Task.isCancelled {
             return 0
         }
-        autoreleasepool {
-            guard let values = try? fileURL.resourceValues(forKeys: resourceKeys) else {
-                return
-            }
-            if values.isRegularFile == true && values.isSymbolicLink != true {
-                if (values.linkCount ?? 2) > 1,
-                   let resourceId = values.fileResourceIdentifier as? NSObject {
-                    guard seenInodes.insert(resourceId).inserted else {
-                        return
-                    }
-                }
-                total += Int64(
-                    values.totalFileAllocatedSize
-                        ?? values.fileAllocatedSize
-                        ?? values.totalFileSize
-                        ?? values.fileSize
-                        ?? 0
-                )
-            } else if values.isSymbolicLink == true {
-                total += Int64(
-                    values.totalFileAllocatedSize
-                        ?? values.fileAllocatedSize
-                        ?? values.totalFileSize
-                        ?? values.fileSize
-                        ?? 0
-                )
+        let info = Int32(ent.pointee.fts_info)
+        guard info == FTS_F || info == FTS_SL || info == FTS_SLNONE,
+              let stp = ent.pointee.fts_statp else {
+            continue
+        }
+        let st = stp.pointee
+        if (st.st_flags & UInt32(SF_DATALESS)) != 0 {
+            continue
+        }
+        if info == FTS_F && st.st_nlink > 1 {
+            guard seenInodes.insert(FileInode(dev: st.st_dev, ino: st.st_ino)).inserted else {
+                continue
             }
         }
+        total += st.st_blocks > 0 ? Int64(st.st_blocks) * 512 : Int64(st.st_size)
     }
 
     return total
 }
 
-/// Pure POSIX/Darwin termination of running app processes matching an `.app` bundle path (no AppKit needed).
-public func terminateRunningApp(bundlePath: String) {
-    let normalized = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
-    guard !normalized.isEmpty, normalized.hasSuffix(".app") else { return }
+/// Deduplicates canonical paths (case-insensitive APFS, trailing slashes stripped) and collapses
+/// child paths whose ancestor directory is already present in the same batch, preserving order.
+public func deduplicateBatchRelatedFiles(_ files: [AppRelatedFile]) -> [AppRelatedFile] {
+    guard !files.isEmpty else { return [] }
 
-    let bufferSize = proc_listallpids(nil, 0)
-    guard bufferSize > 0 else { return }
-    var pids = [pid_t](repeating: 0, count: Int(bufferSize) + 64)
-    let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-    guard count > 0 else { return }
+    var uniqueEntries: [(file: AppRelatedFile, key: String)] = []
+    uniqueEntries.reserveCapacity(files.count)
+    var seenKeys = Set<String>()
 
-    let selfPid = getpid()
-    let matchPrefix = normalized + "/"
-
-    for i in 0..<Int(count) {
-        let pid = pids[i]
-        guard pid > 1, pid != selfPid else { continue }
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-        if len > 0 {
-            let bytes = pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-            if let execPath = String(bytes: bytes, encoding: .utf8), execPath.hasPrefix(matchPrefix) {
-                kill(pid, SIGTERM)
-            }
+    for file in files {
+        let rawPath = file.url.path
+        let normalized = normalizeAbsolutePath(rawPath) ?? {
+            var p = file.url.standardizedFileURL.path
+            while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+            return p
+        }()
+        let key = normalized.lowercased()
+        if seenKeys.insert(key).inserted {
+            uniqueEntries.append((file: file, key: key))
         }
     }
+
+    var result: [AppRelatedFile] = []
+    result.reserveCapacity(uniqueEntries.count)
+
+    for entry in uniqueEntries {
+        let key = entry.key
+        var hasAncestor = false
+        var cursor = key
+        while let slash = cursor.lastIndex(of: "/"), slash != cursor.startIndex {
+            cursor = String(cursor[..<slash])
+            if seenKeys.contains(cursor) {
+                hasAncestor = true
+                break
+            }
+        }
+        if !hasAncestor && key != "/" && seenKeys.contains("/") {
+            hasAncestor = true
+        }
+        if !hasAncestor {
+            result.append(entry.file)
+        }
+    }
+
+    return result
+}
+
+/// Returns `true` when the selected file batch includes an `.app` bundle (full app uninstall vs cache/log cleanup).
+public func containsApplicationBundle(_ files: [AppRelatedFile]) -> Bool {
+    files.contains { $0.category == .application }
+}
+
+/// Validates a custom application folder path added in Settings.
+/// Expands tilde, normalizes, rejects root/home/system subtrees, and verifies an existing directory.
+public func validateCustomAppFolder(_ rawPath: String) -> (normalizedPath: String?, error: String?) {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+        return (nil, "Folder path cannot be empty")
+    }
+
+    let expanded = expandTilde(trimmed)
+    guard let normalized = normalizeAbsolutePath(expanded) else {
+        return (nil, "Folder path must be an absolute path")
+    }
+
+    let homeLower = (normalizeAbsolutePath(homePath) ?? homePath).lowercased()
+    let forbiddenRoots = [
+        "/system", "/bin", "/sbin", "/usr", "/etc",
+        "/private", "/var", "/dev", "/library"
+    ]
+
+    func isForbidden(_ path: String) -> String? {
+        let lower = path.lowercased()
+        if lower == "/" {
+            return "Root directory (/) cannot be added as an app folder"
+        }
+        if lower == homeLower {
+            return "Home directory (~) cannot be added as an app folder"
+        }
+        for root in forbiddenRoots {
+            if lower == root || lower.hasPrefix(root + "/") {
+                return "System/protected path cannot be added as an app folder: \(path)"
+            }
+        }
+        return nil
+    }
+
+    if let reason = isForbidden(normalized) {
+        return (nil, reason)
+    }
+
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir) else {
+        return (nil, "Folder does not exist: \(abbreviateHome(normalized))")
+    }
+    guard isDir.boolValue else {
+        return (nil, "Path is not a directory: \(abbreviateHome(normalized))")
+    }
+
+    let resolved = resolvePathIncludingDanglingSymlink(normalized)
+    if let reason = isForbidden(resolved) {
+        return (nil, reason)
+    }
+
+    return (normalized, nil)
 }
 
 /// Runs an async transform over `items` with bounded concurrency while preserving order.
@@ -443,31 +559,4 @@ public func parallelMap<T: Sendable, R: Sendable>(
         }
         return results.compactMap { $0 }
     }
-}
-
-/// Checks if any process from the given `.app` bundle path is currently running.
-public func isAppRunning(bundlePath: String) -> Bool {
-    let normalized = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
-    guard !normalized.isEmpty else { return false }
-
-    let bufferSize = proc_listallpids(nil, 0)
-    guard bufferSize > 0 else { return false }
-    var pids = [pid_t](repeating: 0, count: Int(bufferSize) + 64)
-    let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-    guard count > 0 else { return false }
-
-    let matchPrefix = normalized + "/"
-    for i in 0..<Int(count) {
-        let pid = pids[i]
-        guard pid > 1 else { continue }
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-        if len > 0 {
-            let bytes = pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-            if let execPath = String(bytes: bytes, encoding: .utf8), execPath.hasPrefix(matchPrefix) {
-                return true
-            }
-        }
-    }
-    return false
 }

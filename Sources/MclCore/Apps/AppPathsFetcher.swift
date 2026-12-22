@@ -57,6 +57,44 @@ public final class AppPathsFetcher: Sendable {
         "default.store", "default.store-shm", "default.store-wal"
     ]
 
+    private static let criticalRoots: Set<String> = [
+        "/", "/Applications", "/Library", "/Users", "/usr", "/bin", "/sbin",
+        "/etc", "/var", "/private", "/private/var", "/private/etc", "/private/tmp", "/tmp", "/opt", homePath,
+        "\(homePath)/Applications", "\(homePath)/Desktop", "\(homePath)/Documents", "\(homePath)/Downloads",
+        "\(homePath)/Movies", "\(homePath)/Music", "\(homePath)/Pictures", "\(homePath)/Library",
+        "\(homePath)/.Trash", "\(homePath)/.config", "\(homePath)/.local", "\(homePath)/.cache", "\(homePath)/.ssh", "\(homePath)/.gnupg",
+        "\(homePath)/Library/Application Scripts", "\(homePath)/Library/Application Support",
+        "\(homePath)/Library/Application Support/CrashReporter",
+        "\(homePath)/Library/Caches", "\(homePath)/Library/Containers", "\(homePath)/Library/Group Containers",
+        "\(homePath)/Library/HTTPStorages", "\(homePath)/Library/LaunchAgents", "\(homePath)/Library/Logs",
+        "\(homePath)/Library/Logs/DiagnosticReports", "\(homePath)/Library/Preferences",
+        "\(homePath)/Library/Preferences/ByHost", "\(homePath)/Library/Saved Application State", "\(homePath)/Library/WebKit",
+        "/Library/Application Support", "/Library/Application Support/CrashReporter",
+        "/Library/Caches", "/Library/LaunchAgents", "/Library/LaunchDaemons",
+        "/Library/Logs", "/Library/Logs/DiagnosticReports", "/Library/Preferences",
+        "/Library/PrivilegedHelperTools", "/Users/Shared", "/Users/Shared/Library/Application Support"
+    ]
+
+    private static let standardVendorParentRoots: Set<String> = [
+        "\(homePath)/Library", "\(homePath)/Library/Application Support", "\(homePath)/Library/Caches",
+        "\(homePath)/Library/Logs", "\(homePath)/Library/Preferences",
+        "/Library", "/Library/Application Support", "/Library/Caches", "/Library/Logs"
+    ]
+
+    private static let standardLibraryRootPrefixes: [String] = [
+        "\(homePath)/Library/Application Support/",
+        "\(homePath)/Library/Caches/",
+        "\(homePath)/Library/Logs/",
+        "\(homePath)/Library/Preferences/",
+        "\(homePath)/Library/Saved Application State/",
+        "\(homePath)/Library/HTTPStorages/",
+        "\(homePath)/Library/WebKit/",
+        "\(homePath)/Library/Containers/",
+        "/Library/Application Support/",
+        "/Library/Caches/",
+        "/Library/Logs/"
+    ]
+
     private struct SiblingAppIdentity: Sendable {
         let standardizedPath: String
         let rawBundleIds: [String]
@@ -92,12 +130,18 @@ public final class AppPathsFetcher: Sendable {
     private let searchTextContent: Bool
     private let cached: CachedIdentifiers
     private let siblingApps: [SiblingAppIdentity]
+    private let siblingAppPaths: Set<String>
+    private let siblingForcePaths: [String]
+    private let siblingRawFolderNames: Set<String>
+    private let siblingFormattedFolderNames: Set<String>
     private let siblingCompanies: Set<String>
     private let isSharedVendor: Bool
     private let isSharedTeamId: Bool
+    private let isGenericBundleLeaf: Bool
     public let hasDuplicateSiblingInstall: Bool
-    private let conditions: [AppCondition]
+    private let matchingConditions: [AppCondition]
     private let skipConditions: [SkipCondition]
+    private let configuredAppLocationRoots: Set<String>
 
     public init(
         appInfo: AppInfo,
@@ -113,8 +157,10 @@ public final class AppPathsFetcher: Sendable {
         self.sensitivity = sensitivity ?? cfg.searchSensitivity
         self.searchTextContent = searchTextContent ?? cfg.searchTextContent
         let appConditions = SearchConditions.appConditions()
-        self.conditions = appConditions
         self.skipConditions = SearchConditions.skipConditions()
+        self.configuredAppLocationRoots = Set(
+            locations.apps.paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        )
 
         let rawBundleId = appInfo.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let formattedBundleId = rawBundleId.isEmpty ? "" : rawBundleId.pearFormat()
@@ -283,8 +329,19 @@ public final class AppPathsFetcher: Sendable {
         }
 
         self.siblingApps = siblings
+        self.siblingAppPaths = Set(siblings.map(\.standardizedPath))
+        self.siblingForcePaths = siblings.flatMap(\.knownForcePaths)
+        self.siblingRawFolderNames = siblings.reduce(into: Set<String>()) { $0.formUnion($1.knownRawFolderNames) }
+        self.siblingFormattedFolderNames = siblings.reduce(into: Set<String>()) { $0.formUnion($1.knownFormattedFolderNames) }
         self.siblingCompanies = companies
         self.hasDuplicateSiblingInstall = duplicateSiblingFound
+        self.matchingConditions = useBundleId
+            ? appConditions.filter { $0.matches(bundleIdentifier: appInfo.bundleIdentifier, formattedBundleId: formattedBundleId) }
+            : []
+        let lowerParts = rawParts.map { $0.lowercased() }
+        self.isGenericBundleLeaf = lowerParts.count >= 3
+            && Self.sharedMultiAppVendors.contains(lowerParts[1].pearFormat())
+            && Self.genericBundleLeaves.contains(lowerParts.last ?? "")
         if let company = formattedCompany, !company.isEmpty {
             self.isSharedVendor = Self.sharedMultiAppVendors.contains(company) || companies.contains(company)
         } else {
@@ -299,35 +356,39 @@ public final class AppPathsFetcher: Sendable {
 
     /// Scans all standard macOS locations and returns categorized, sized, deduplicated related files.
     public func findRelatedFiles() async -> [AppRelatedFile] {
-        let deduped: [URL] = await Task.detached(priority: .userInitiated) {
-            var collected = Set<URL>()
+        let deduped: [(url: URL, reason: String)] = await Task.detached(priority: .userInitiated) {
+            var collected: [URL: String] = [:]
             var scannedDirMaxDepth: [String: Int] = [:]
+
+            func record(_ url: URL, reason: String) {
+                let std = url.standardizedFileURL
+                if collected[std] == nil {
+                    collected[std] = reason
+                }
+            }
 
             // 1. Always include the app bundle itself (handles wrapped iOS/iPadOS apps safely)
             if !self.appInfo.path.path.contains(".Trash") {
                 let appURL = self.resolvedTopLevelAppURL()
-                collected.insert(appURL.standardizedFileURL)
+                record(appURL, reason: "app bundle")
             }
 
             // Sibling-install guard: another copy of the same bundleIdentifier exists at a different
             // path, so remove ONLY this `.app` bundle and keep shared `~/Library` / `~` data intact.
             if self.hasDuplicateSiblingInstall {
-                return Array(collected)
+                return collected.map { (url: $0.key, reason: $0.value) }
             }
 
             // 2. Containers by bundle ID & UUID metadata
             for c in self.findContainers() where !self.isExcludedByForceCondition(c) {
-                collected.insert(c.standardizedFileURL)
+                record(c, reason: "container")
             }
 
             // 3. Force-include condition paths
-            for cond in self.conditions {
-                if self.cached.useBundleIdentifier
-                    && cond.matches(bundleIdentifier: self.appInfo.bundleIdentifier, formattedBundleId: self.cached.formattedBundleId) {
-                    for forced in cond.includeForce
-                        where !self.isProtectedSystemOrSiblingURL(forced) && !self.isExcludedByForceCondition(forced) {
-                        collected.insert(forced.standardizedFileURL)
-                    }
+            for cond in self.matchingConditions {
+                for forced in cond.includeForce
+                    where !self.isProtectedSystemOrSiblingURL(forced) && !self.isExcludedByForceCondition(forced) {
+                    record(forced, reason: "force rule")
                 }
             }
 
@@ -364,16 +425,20 @@ public final class AppPathsFetcher: Sendable {
             }
 
             // 5. Remove nested child paths if parent directory is already in the set
-            return Self.removeRedundantNestedURLs(collected)
+            let kept = Self.removeRedundantNestedURLs(Set(collected.keys))
+            return kept.map { (url: $0, reason: collected[$0] ?? "match") }
         }.value
 
         // 6. Compute sizes & categories in parallel
-        let files = await parallelMap(deduped, maxConcurrency: 8) { url -> AppRelatedFile? in
+        let files = await parallelMap(deduped, maxConcurrency: 8) { entry -> AppRelatedFile? in
             if Task.isCancelled { return nil }
-            let cat = AppFileCategory.categorize(url)
-            let size = totalSizeOnDisk(for: url)
-            let prot = !TrashManager.shared.isSafeToDelete(url.path)
-            return AppRelatedFile(url: url, category: cat, size: size, isProtected: prot)
+            let cat = AppFileCategory.categorize(entry.url)
+            let size = totalSizeOnDisk(for: entry.url)
+            let pathLower = entry.url.path.lowercased()
+            let isReceipt = pathLower.hasPrefix("/private/var/db/receipts/") || pathLower.hasPrefix("/var/db/receipts/")
+            let prot = !TrashManager.shared.isSafeToDelete(entry.url.path, allowThirdPartyPkgReceipts: isReceipt)
+            let selfProt = prot && SelfProtection.shared.isProtectedPath(entry.url.path)
+            return AppRelatedFile(url: entry.url, category: cat, size: size, isProtected: prot, isSelfProtected: selfProt, matchReason: entry.reason)
         }
 
         return files.compactMap { $0 }.sorted { lhs, rhs in
@@ -431,6 +496,30 @@ public final class AppPathsFetcher: Sendable {
         "prefpane", "savedstate", "qlgenerator", "saver", "mdimporter", "pkg"
     ]
 
+    /// Known file/bundle suffixes stripped before matching. Reverse-DNS names like
+    /// `com.hnc.Discord` or `com.spotify.client` are preserved intact instead of losing their last segment.
+    private static let knownStrippableExtensions: Set<String> = [
+        "plist", "savedstate", "binarycookies", "conf", "json", "xml", "ini",
+        "log", "db", "sqlite", "sqlite3", "sfl", "sfl2", "sfl3",
+        "lssharedfilelist", "lockfile", "store", "store-shm", "store-wal",
+        "app", "bundle", "framework", "plugin", "prefpane", "qlgenerator",
+        "saver", "mdimporter", "xpc", "appex", "kext", "pkg", "bom",
+        "txt", "dat", "cache", "bak", "tmp", "sock", "pid",
+        "crash", "ips", "diag", "hang", "spin", "dylib", "so", "sh", "py",
+        "dmg", "zip", "gz", "tar", "cfg", "yaml", "yml", "toml", "db-shm", "db-wal"
+    ]
+
+    /// Strips only recognized file/bundle extensions, preserving reverse-DNS identifiers
+    /// (e.g. `com.hnc.Discord` stays `com.hnc.Discord`, while `com.hnc.Discord.plist` -> `com.hnc.Discord`).
+    public static func stripKnownFileExtension(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, knownStrippableExtensions.contains(ext) else {
+            return name
+        }
+        let stem = (name as NSString).deletingPathExtension
+        return stem.isEmpty ? name : stem
+    }
+
     public static let protectedCLIDotdirs: Set<String> = [
         ".claude", ".codex", ".gemini"
     ]
@@ -470,7 +559,7 @@ public final class AppPathsFetcher: Sendable {
         isLibraryRoot: Bool,
         isHomeRoot: Bool,
         scannedDirMaxDepth: inout [String: Int],
-        into collected: inout Set<URL>
+        into collected: inout [URL: String]
     ) {
         let stdLoc = URL(fileURLWithPath: location).standardizedFileURL.path
         let remaining = maxDepth - depth
@@ -490,12 +579,7 @@ public final class AppPathsFetcher: Sendable {
             }
 
             let itemURL = URL(fileURLWithPath: stdLoc).appendingPathComponent(entry).standardizedFileURL
-            let normalizedName: String
-            if itemURL.pathExtension.isEmpty {
-                normalizedName = entry.pearFormat()
-            } else {
-                normalizedName = (entry as NSString).deletingPathExtension.pearFormat()
-            }
+            let normalizedName = Self.stripKnownFileExtension(entry).pearFormat()
 
             var isDir: ObjCBool = false
             let isLink = itemURL.isSymlink
@@ -510,10 +594,16 @@ public final class AppPathsFetcher: Sendable {
             let isSkipPrefix = isSkippedByPrefix(normalizedName)
             var matchedHere = false
 
-            if !isProtected && !isSkipPrefix && !collected.contains(itemURL) {
-                let nameMatched = matchesApp(normalizedItemName: normalizedName, scannedItemURL: itemURL)
-                let contentMatched = !nameMatched && !isDir.boolValue && !itemURL.isSymlink && matchesFileContent(at: itemURL)
-                if nameMatched || contentMatched {
+            if !isProtected && !isSkipPrefix && collected[itemURL] == nil {
+                let reason: String?
+                if let nameReason = matchReasonForApp(normalizedItemName: normalizedName, scannedItemURL: itemURL) {
+                    reason = nameReason
+                } else if !isDir.boolValue && !itemURL.isSymlink && matchesFileContent(at: itemURL) {
+                    reason = "content"
+                } else {
+                    reason = nil
+                }
+                if let reason {
                     matchedHere = true
                     let itemToAdd: URL
                     if isLibraryRoot && depth == 2 {
@@ -528,6 +618,7 @@ public final class AppPathsFetcher: Sendable {
                             return sibs.filter { $0 != ".DS_Store" }.count > 1
                         }()
                         if !Locations.standardLibrarySubdirectories.contains(parentName)
+                            && !configuredAppLocationRoots.contains(parentURL.standardizedFileURL.path)
                             && !isProtectedVendor
                             && !hasSiblings
                             && !isProtectedSystemOrSiblingURL(parentURL) {
@@ -538,8 +629,8 @@ public final class AppPathsFetcher: Sendable {
                     } else {
                         itemToAdd = itemURL
                     }
-                    if !isExcludedByForceCondition(itemToAdd) {
-                        collected.insert(itemToAdd)
+                    if !isExcludedByForceCondition(itemToAdd) && collected[itemToAdd] == nil {
+                        collected[itemToAdd] = reason
                     }
                 }
             }
@@ -605,12 +696,9 @@ public final class AppPathsFetcher: Sendable {
     }
 
     private func isExcludedByForceCondition(_ url: URL) -> Bool {
+        guard !matchingConditions.isEmpty else { return false }
         let path = url.standardizedFileURL.path
-        for cond in conditions {
-            guard cached.useBundleIdentifier
-                && cond.matches(bundleIdentifier: appInfo.bundleIdentifier, formattedBundleId: cached.formattedBundleId) else {
-                continue
-            }
+        for cond in matchingConditions {
             for exPath in cond.excludeForcePaths {
                 if path == exPath || path.hasPrefix(exPath + "/") {
                     return true
@@ -624,14 +712,8 @@ public final class AppPathsFetcher: Sendable {
     /// that must never be deleted directly, while still allowing recursion into its app-specific children.
     public func isSharedVendorContainer(_ url: URL) -> Bool {
         let stdURL = url.standardizedFileURL
-        let h = homePath
         let parentPath = stdURL.deletingLastPathComponent().path
-        let standardRoots: Set<String> = [
-            "\(h)/Library", "\(h)/Library/Application Support", "\(h)/Library/Caches",
-            "\(h)/Library/Logs", "\(h)/Library/Preferences",
-            "/Library", "/Library/Application Support", "/Library/Caches", "/Library/Logs"
-        ]
-        guard standardRoots.contains(parentPath) else { return false }
+        guard Self.standardVendorParentRoots.contains(parentPath) else { return false }
         let folderFormatted = stdURL.lastPathComponent.pearFormat()
         return folderFormatted != cached.formattedAppName
             && folderFormatted != cached.formattedBundleId
@@ -641,11 +723,7 @@ public final class AppPathsFetcher: Sendable {
     /// Checks via `lstat` that `path` is a regular file (never a symlink/directory/FIFO)
     /// and NOT an evicted iCloud / FileProvider dataless file (`SF_DATALESS`).
     public static func isRegularNonDatalessFile(atPath path: String) -> (isRegular: Bool, size: Int64) {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return (false, 0) }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return (false, 0) }
-        guard (st.st_flags & UInt32(SF_DATALESS)) == 0 else { return (false, 0) }
-        return (true, Int64(st.st_size))
+        regularNonDatalessFileInfo(atPath: path, followSymlinks: false)
     }
 
     /// Optional deep content inspection (enabled via Settings -> Search Text Content).
@@ -704,7 +782,7 @@ public final class AppPathsFetcher: Sendable {
 
     /// Boundary-aware token splitter (`MyArchiveHelper` -> `["my","archive","helper"]`, `com.browser.Arc` -> `["com","browser","arc"]`).
     public static func extractBoundaryTokens(from rawName: String) -> Set<String> {
-        let stem = (rawName as NSString).deletingPathExtension
+        let stem = stripKnownFileExtension(rawName)
         let source = stem.isEmpty ? rawName : stem
         var tokens = Set<String>()
         var current = ""
@@ -763,24 +841,7 @@ public final class AppPathsFetcher: Sendable {
             return true
         }
 
-        let criticalRoots: Set<String> = [
-            "/", "/Applications", "/Library", "/Users", "/usr", "/bin", "/sbin",
-            "/etc", "/var", "/private", "/private/var", "/private/etc", "/private/tmp", "/tmp", "/opt", h,
-            "\(h)/Applications", "\(h)/Desktop", "\(h)/Documents", "\(h)/Downloads",
-            "\(h)/Movies", "\(h)/Music", "\(h)/Pictures", "\(h)/Library",
-            "\(h)/.Trash", "\(h)/.config", "\(h)/.local", "\(h)/.cache", "\(h)/.ssh", "\(h)/.gnupg",
-            "\(h)/Library/Application Scripts", "\(h)/Library/Application Support",
-            "\(h)/Library/Application Support/CrashReporter",
-            "\(h)/Library/Caches", "\(h)/Library/Containers", "\(h)/Library/Group Containers",
-            "\(h)/Library/HTTPStorages", "\(h)/Library/LaunchAgents", "\(h)/Library/Logs",
-            "\(h)/Library/Logs/DiagnosticReports", "\(h)/Library/Preferences",
-            "\(h)/Library/Preferences/ByHost", "\(h)/Library/Saved Application State", "\(h)/Library/WebKit",
-            "/Library/Application Support", "/Library/Application Support/CrashReporter",
-            "/Library/Caches", "/Library/LaunchAgents", "/Library/LaunchDaemons",
-            "/Library/Logs", "/Library/Logs/DiagnosticReports", "/Library/Preferences",
-            "/Library/PrivilegedHelperTools", "/Users/Shared", "/Users/Shared/Library/Application Support"
-        ]
-        if criticalRoots.contains(path) { return true }
+        if Self.criticalRoots.contains(path) { return true }
 
         if Self.swiftDataDefaultStoreFiles.contains(lowerName) {
             let parent = stdURL.deletingLastPathComponent().path
@@ -801,7 +862,7 @@ public final class AppPathsFetcher: Sendable {
         let targetStdPath = appInfo.path.standardizedFileURL.path
         let topLevelAppPath = resolvedTopLevelAppURL().path
         if stdURL.pathExtension == "app" && path != targetStdPath && path != topLevelAppPath {
-            if siblingApps.contains(where: { $0.standardizedPath == path }) {
+            if siblingAppPaths.contains(path) {
                 return true
             }
         }
@@ -815,14 +876,12 @@ public final class AppPathsFetcher: Sendable {
             path == forcePath || path.hasPrefix(forcePath + "/")
         }
         if !matchesTargetForcePath {
-            for sibling in siblingApps {
-                if sibling.knownForcePaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
-                    return true
-                }
+            if siblingForcePaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+                return true
             }
         }
 
-        let lowerStem = (lowerName as NSString).deletingPathExtension
+        let lowerStem = Self.stripKnownFileExtension(lowerName)
         let itemStemFormatted = lowerStem.pearFormat()
         let itemFullFormatted = stdURL.lastPathComponent.pearFormat()
 
@@ -872,7 +931,7 @@ public final class AppPathsFetcher: Sendable {
         if let rootChild = Self.immediateChildUnderStandardLibraryRoot(of: path) {
             let childLower = rootChild.lowercased()
             if childLower != lowerName {
-                let childStem = (childLower as NSString).deletingPathExtension
+                let childStem = Self.stripKnownFileExtension(childLower)
                 namesToCheck.append((childLower, childStem, rootChild.pearFormat(), childStem.pearFormat()))
             }
         }
@@ -888,17 +947,15 @@ public final class AppPathsFetcher: Sendable {
                 continue
             }
 
-            for sibling in siblingApps {
-                if sibling.knownRawFolderNames.contains(candidate.raw)
-                    || sibling.knownRawFolderNames.contains(candidate.stem) {
-                    return true
-                }
-                if candidate.stemFmt.count >= 4 && (
-                    sibling.knownFormattedFolderNames.contains(candidate.stemFmt)
-                    || sibling.knownFormattedFolderNames.contains(candidate.fullFmt)
-                ) {
-                    return true
-                }
+            if siblingRawFolderNames.contains(candidate.raw)
+                || siblingRawFolderNames.contains(candidate.stem) {
+                return true
+            }
+            if candidate.stemFmt.count >= 4 && (
+                siblingFormattedFolderNames.contains(candidate.stemFmt)
+                || siblingFormattedFolderNames.contains(candidate.fullFmt)
+            ) {
+                return true
             }
         }
 
@@ -906,88 +963,70 @@ public final class AppPathsFetcher: Sendable {
     }
 
     public func matchesApp(normalizedItemName: String, scannedItemURL: URL) -> Bool {
+        matchReasonForApp(normalizedItemName: normalizedItemName, scannedItemURL: scannedItemURL) != nil
+    }
+
+    public func matchReasonForApp(normalizedItemName: String, scannedItemURL: URL) -> String? {
         if isExcludedByForceCondition(scannedItemURL) {
-            return false
+            return nil
         }
 
-        for cond in conditions {
-            if cached.useBundleIdentifier
-                && cond.matches(bundleIdentifier: appInfo.bundleIdentifier, formattedBundleId: cached.formattedBundleId) {
-                if cond.exclude.contains(where: { normalizedItemName.contains($0) }) {
-                    return false
-                }
-                if cond.include.contains(where: { normalizedItemName.contains($0) }) {
-                    return true
-                }
+        for cond in matchingConditions {
+            if cond.exclude.contains(where: { normalizedItemName.contains($0) }) {
+                return nil
+            }
+            if cond.include.contains(where: { normalizedItemName.contains($0) }) {
+                return "rule"
             }
         }
 
         let isStrict = sensitivity == .strict
-        let rawTokens = Self.extractBoundaryTokens(from: scannedItemURL.lastPathComponent)
+        let rawTokens: Set<String> = isStrict ? [] : Self.extractBoundaryTokens(from: scannedItemURL.lastPathComponent)
 
         for entitlement in cached.formattedEntitlements {
             if matchesIdentifier(entitlement, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict) {
-                return true
+                return "entitlement"
             }
         }
 
         if appInfo.webApp {
-            return cached.useBundleIdentifier && !cached.formattedBundleId.isEmpty && normalizedItemName.contains(cached.formattedBundleId)
+            let matched = cached.useBundleIdentifier && !cached.formattedBundleId.isEmpty && normalizedItemName.contains(cached.formattedBundleId)
+            return matched ? "bundle ID" : nil
         }
 
-        let fullBundleMatch = !cached.formattedBundleId.isEmpty && normalizedItemName.contains(cached.formattedBundleId)
-
-        let appNameMatch = matchesIdentifier(cached.formattedAppName, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict)
-        let pathNameMatch = matchesIdentifier(cached.pathComponentName, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict)
-        let lettersMatch: Bool
-        if let lettersOnly = cached.appNameLettersOnly {
-            lettersMatch = matchesIdentifier(lettersOnly, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict)
-        } else {
-            lettersMatch = false
+        if cached.useBundleIdentifier && !cached.formattedBundleId.isEmpty && normalizedItemName.contains(cached.formattedBundleId) {
+            return "bundle ID"
+        }
+        if let base = cached.formattedBaseBundleId, base.count >= 5, normalizedItemName.contains(base) {
+            return "bundle ID"
+        }
+        if matchesIdentifier(cached.formattedAppName, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict)
+            || matchesIdentifier(cached.pathComponentName, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict) {
+            return "name"
+        }
+        if let lettersOnly = cached.appNameLettersOnly,
+           matchesIdentifier(lettersOnly, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict) {
+            return "name"
+        }
+        if !isStrict, let stripped = cached.formattedAppNameStripped,
+           matchesIdentifier(stripped, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: false) {
+            return "name"
+        }
+        if !isStrict && cached.bundleLastTwoComponents.count >= 5 {
+            if !isGenericBundleLeaf && normalizedItemName.contains(cached.bundleLastTwoComponents) {
+                return "bundle ID"
+            }
+        }
+        if sensitivity == .deep, !isSharedVendor, let company = cached.formattedCompanyName, company.count >= 5,
+           normalizedItemName.contains(company) {
+            return "company"
+        }
+        if sensitivity == .deep, !isSharedTeamId, let team = cached.formattedTeamIdentifier, team.count >= 5,
+           normalizedItemName.contains(team) {
+            return "TeamID"
         }
 
-        let twoComponentMatch: Bool
-        if sensitivity != .strict && cached.bundleLastTwoComponents.count >= 5 {
-            let rawParts = appInfo.bundleIdentifier.components(separatedBy: ".").map { $0.lowercased() }
-            let isGenericLeaf = rawParts.count >= 3
-                && Self.sharedMultiAppVendors.contains(rawParts[1].pearFormat())
-                && Self.genericBundleLeaves.contains(rawParts.last ?? "")
-            twoComponentMatch = !isGenericLeaf && normalizedItemName.contains(cached.bundleLastTwoComponents)
-        } else {
-            twoComponentMatch = false
-        }
-
-        let companyMatch: Bool
-        if sensitivity == .deep, !isSharedVendor, let company = cached.formattedCompanyName, company.count >= 5 {
-            companyMatch = normalizedItemName.contains(company)
-        } else {
-            companyMatch = false
-        }
-
-        let teamMatch: Bool
-        if sensitivity == .deep, !isSharedTeamId, let team = cached.formattedTeamIdentifier, team.count >= 5 {
-            teamMatch = normalizedItemName.contains(team)
-        } else {
-            teamMatch = false
-        }
-
-        let baseBundleMatch: Bool
-        if let base = cached.formattedBaseBundleId, base.count >= 5 {
-            baseBundleMatch = normalizedItemName.contains(base)
-        } else {
-            baseBundleMatch = false
-        }
-
-        let strippedMatch: Bool
-        if sensitivity != .strict, let stripped = cached.formattedAppNameStripped {
-            strippedMatch = matchesIdentifier(stripped, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: false)
-        } else {
-            strippedMatch = false
-        }
-
-        return (cached.useBundleIdentifier && fullBundleMatch)
-            || appNameMatch || pathNameMatch || lettersMatch
-            || twoComponentMatch || companyMatch || teamMatch || baseBundleMatch || strippedMatch
+        return nil
     }
 
     /// Validates that a bundle identifier is strong enough for matching:
@@ -1095,25 +1134,10 @@ public final class AppPathsFetcher: Sendable {
     }
 
     private static func immediateChildUnderStandardLibraryRoot(of path: String) -> String? {
-        let h = homePath
-        let prefixes = [
-            "\(h)/Library/Application Support/",
-            "\(h)/Library/Caches/",
-            "\(h)/Library/Logs/",
-            "\(h)/Library/Preferences/",
-            "\(h)/Library/Saved Application State/",
-            "\(h)/Library/HTTPStorages/",
-            "\(h)/Library/WebKit/",
-            "\(h)/Library/Containers/",
-            "/Library/Application Support/",
-            "/Library/Caches/",
-            "/Library/Logs/"
-        ]
-        for prefix in prefixes where path.hasPrefix(prefix) {
+        for prefix in standardLibraryRootPrefixes where path.hasPrefix(prefix) {
             let rest = path.dropFirst(prefix.count)
             guard !rest.isEmpty else { return nil }
-            let first = rest.split(separator: "/", maxSplits: 1).first.map(String.init)
-            return first
+            return rest.split(separator: "/", maxSplits: 1).first.map(String.init)
         }
         return nil
     }
@@ -1121,14 +1145,12 @@ public final class AppPathsFetcher: Sendable {
     private static func removeRedundantNestedURLs(_ urls: Set<URL>) -> [URL] {
         let sorted = urls.sorted { $0.path.count < $1.path.count }
         var kept: [URL] = []
+        var keptLowerPrefixes: [String] = []
         for url in sorted {
-            let p = url.path
-            let covered = kept.contains { parent in
-                let pp = parent.path.hasSuffix("/") ? parent.path : parent.path + "/"
-                return p.hasPrefix(pp)
-            }
-            if !covered {
+            let lower = url.path.lowercased()
+            if !keptLowerPrefixes.contains(where: { lower.hasPrefix($0) }) {
                 kept.append(url)
+                keptLowerPrefixes.append(lower.hasSuffix("/") ? lower : lower + "/")
             }
         }
         return kept

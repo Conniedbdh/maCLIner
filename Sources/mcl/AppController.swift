@@ -1,18 +1,63 @@
 import Foundation
+import Darwin
 import MclCore
 import MclTUI
+
+enum ScanScope: Hashable {
+    case apps, appDetail, orphans, dev, plugins, pkgs, pkgBom, services, homebrew, homebrewMaintenance
+}
+
+@MainActor
+final class ScanTasks {
+    private var tasks: [ScanScope: Task<Void, Never>] = [:]
+    private var generations: [ScanScope: UInt64] = [:]
+    var onStateChange: (@MainActor () -> Void)?
+
+    func run(_ scope: ScanScope, work: @escaping @MainActor (_ isCurrent: @escaping @MainActor () -> Bool) async -> Void) {
+        tasks[scope]?.cancel()
+        let gen = (generations[scope] ?? 0) &+ 1
+        generations[scope] = gen
+        tasks[scope] = Task { [weak self] in
+            defer {
+                if let self, self.generations[scope] == gen { self.tasks[scope] = nil }
+                self?.onStateChange?()
+            }
+            let isCurrent: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return !Task.isCancelled && self.generations[scope] == gen
+            }
+            await work(isCurrent)
+        }
+    }
+
+    func cancel(_ scope: ScanScope) {
+        tasks[scope]?.cancel()
+        tasks[scope] = nil
+        generations[scope] = (generations[scope] ?? 0) &+ 1
+    }
+
+    func wait(_ scope: ScanScope) async {
+        await tasks[scope]?.value
+    }
+}
 
 @MainActor
 final class AppController {
     let terminal = Terminal.shared
     let renderer = ScreenRenderer()
     let state = AppStateModel()
+    let scans = ScanTasks()
     var shouldQuit = false
     var tick = 0
+    var needsRender = true
 
     func run() async {
         terminal.enterRawMode()
         defer { terminal.exitRawMode() }
+
+        scans.onStateChange = { [weak self] in
+            self?.needsRender = true
+        }
 
         if !state.fdaStatus.hasFullDiskAccess {
             state.setStatus(state.fdaStatus.hint, isError: false)
@@ -21,24 +66,40 @@ final class AppController {
         // Kick off initial Apps scan immediately
         triggerLoadForCurrentTab(force: false)
 
+        var lastSpinnerTick = CFAbsoluteTimeGetCurrent()
+
         while !shouldQuit && !terminal.shouldTerminate() {
             let resized = terminal.consumeResizeFlag()
             let forceRedraw = resized || terminal.consumeFullRedraw()
             if forceRedraw {
                 renderer.invalidate()
+                needsRender = true
             }
 
-            render(forceFull: forceRedraw)
+            let animating = state.isBusy || state.isCurrentTabLoading
+            if animating {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastSpinnerTick >= 0.1 {
+                    tick &+= 1
+                    lastSpinnerTick = now
+                    needsRender = true
+                }
+            }
+
+            if needsRender {
+                render(forceFull: forceRedraw)
+                needsRender = false
+            }
 
             // Poll STDIN on a detached thread so Swift concurrency tasks keep making progress!
+            let pollMs: Int32 = animating ? 50 : 120
             let key: KeyEvent? = await Task.detached(priority: .userInitiated) {
-                InputReader.pollKey(timeoutMs: 45)
+                InputReader.pollKey(timeoutMs: pollMs)
             }.value
-
-            tick &+= 1
 
             if let key {
                 await handleKey(key)
+                needsRender = true
             }
         }
     }
@@ -97,13 +158,13 @@ final class AppController {
         // Normalize Russian layout -> QWERTY for all command hotkeys
         let key = Self.normalizeHotkey(rawKey)
 
-        // 2. Two-step confirmation bar intercepts all keys ([y/n] / Esc / q)
+        // 2. Two-step confirmation bar intercepts all keys ([y/n] / Esc / q / Ctrl+C)
         if let confirm = state.pendingConfirm {
             switch key {
             case .char("y"), .char("Y"):
                 state.pendingConfirm = nil
                 await confirm.onConfirm()
-            case .char("n"), .char("N"), .escape, .char("q"), .char("Q"):
+            case .char("n"), .char("N"), .escape, .ctrlC, .char("q"), .char("Q"):
                 state.pendingConfirm = nil
                 state.setStatus("Cancelled")
             default:
@@ -126,7 +187,7 @@ final class AppController {
 
         // 5. Brew package detail popup
         if state.activeTab == .homebrew, state.activeBrewDetail != nil {
-            if key == .escape || key == .left || key == .char("q") || key == .char("Q") {
+            if key == .escape || key == .ctrlC || key == .left || key == .char("q") || key == .char("Q") {
                 state.activeBrewDetail = nil
             }
             return
@@ -134,6 +195,9 @@ final class AppController {
 
         // 6. Global quit / help / settings / refresh
         switch key {
+        case .ctrlC:
+            shouldQuit = true
+            return
         case .char("q"), .char("Q"):
             if state.activeTab == .apps, state.activeAppDetail != nil {
                 exitDrillDown()
@@ -151,6 +215,7 @@ final class AppController {
             state.settingsCursor = 0
             return
         case .char("r"), .char("R"):
+            state.fdaStatus = FDACheck.check()
             triggerLoadForCurrentTab(force: true)
             return
         case .tab:
@@ -178,6 +243,26 @@ final class AppController {
         case .down, .char("j"):
             if count > 0 {
                 state.currentCursor = min(count - 1, state.currentCursor + 1)
+                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
+            }
+        case .pageUp:
+            if count > 0 {
+                state.currentCursor = max(0, state.currentCursor - max(1, viewportH - 1))
+                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
+            }
+        case .pageDown:
+            if count > 0 {
+                state.currentCursor = min(count - 1, state.currentCursor + max(1, viewportH - 1))
+                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
+            }
+        case .home:
+            if count > 0 {
+                state.currentCursor = 0
+                state.currentScroll = 0
+            }
+        case .end:
+            if count > 0 {
+                state.currentCursor = count - 1
                 state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
             }
         case .escape:
@@ -218,6 +303,8 @@ final class AppController {
 
     func exitDrillDown() {
         if state.activeTab == .apps, state.activeAppDetail != nil {
+            scans.cancel(.appDetail)
+            state.appDetailLoading = false
             state.activeAppDetail = nil
             state.appDetailFiles = []
             state.appDetailSelectedIds.removeAll()
@@ -227,6 +314,8 @@ final class AppController {
             state.cursors[.homebrew] = 0
             state.scrolls[.homebrew] = 0
         } else if state.activeTab == .pkgs, state.activePkgDetail != nil {
+            scans.cancel(.pkgBom)
+            state.pkgBomLoading = false
             state.activePkgDetail = nil
             state.pkgBomFiles = []
             state.pkgBomSelectedPaths.removeAll()
@@ -236,32 +325,38 @@ final class AppController {
     func triggerLoadForCurrentTab(force: Bool) {
         switch state.activeTab {
         case .apps:
-            if !state.appsLoaded || force {
-                Task { await self.loadApps(force: force) }
+            if let activeApp = state.activeAppDetail, force {
+                startAppDetailScan(for: activeApp, force: true)
+            } else if !state.appsLoaded || force {
+                startAppsLoad(force: force)
             }
         case .homebrew:
             if !state.brewLoaded || force {
-                Task { await self.loadHomebrew(force: force) }
+                startHomebrewLoad(force: force)
+            } else if state.brewSubTab == .maintenance && !state.brewMaintenanceLoaded {
+                startHomebrewMaintenanceLoad(force: false)
             }
         case .orphaned:
             if !state.orphansLoaded || force {
-                Task { await self.loadOrphans(force: force) }
+                startOrphansLoad(force: force)
             }
         case .dev:
-            if !state.devLoaded || force {
-                Task { await self.loadDev(force: force) }
+            if !state.isCurrentDevSubModeLoaded || force {
+                startDevSubModeLoad(force: force)
             }
         case .plugins:
             if !state.pluginsLoaded || force {
-                Task { await self.loadPlugins(force: force) }
+                startPluginsLoad(force: force)
             }
         case .pkgs:
-            if !state.pkgsLoaded || force {
-                Task { await self.loadPkgs(force: force) }
+            if let activePkg = state.activePkgDetail, force {
+                startPkgBomScan(for: activePkg)
+            } else if !state.pkgsLoaded || force {
+                startPkgsLoad(force: force)
             }
         case .services:
             if !state.servicesLoaded || force {
-                Task { await self.loadServices(force: force) }
+                startServicesLoad(force: force)
             }
         }
     }
@@ -351,8 +446,12 @@ final class AppController {
         state.isBusy = true
         state.busyText = sanitizeDisplayName(text)
         render(forceFull: false)
+        defer {
+            tcflush(STDIN_FILENO, TCIFLUSH)
+            state.isBusy = false
+            state.busyText = ""
+            needsRender = true
+        }
         await work()
-        state.isBusy = false
-        state.busyText = ""
     }
 }

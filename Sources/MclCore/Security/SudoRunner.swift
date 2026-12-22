@@ -29,9 +29,15 @@ public final class SudoRunner: @unchecked Sendable {
         }
     }
 
-    private static var safeSystemEnvironment: [String: String] {
+    internal static var safeSystemEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        for key in Array(env.keys) {
+            if key == "SUDO_ASKPASS" || key == "ENV" || key == "BASH_ENV" || key == "IFS" || key.hasPrefix("DYLD_") {
+                env.removeValue(forKey: key)
+            }
+        }
+        env["PATH"] = ProcessRunner.systemPath
+        env["HOME"] = homePath
         return env
     }
 
@@ -67,7 +73,8 @@ public final class SudoRunner: @unchecked Sendable {
             }
             let status = Self.spawnForegroundInteractive(
                 executable: "/usr/bin/sudo",
-                arguments: ["-v"]
+                arguments: ["-v"],
+                environment: Self.safeSystemEnvironment
             )
             return status == 0
         }
@@ -107,7 +114,7 @@ public final class SudoRunner: @unchecked Sendable {
 
         do {
             try task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
             task.waitUntilExit()
             let output = String(data: data, encoding: .utf8) ?? ""
             return (task.terminationStatus == 0, output)

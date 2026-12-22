@@ -5,11 +5,13 @@ public enum LaunchServiceType: String, CaseIterable, Sendable {
     case agent = "Agent"
     case daemon = "Daemon"
     case service = "XPC"
+    case loginItem = "Login"
 }
 
 public enum LaunchServiceLoadState: String, Hashable, Sendable {
     case loaded
     case unloaded
+    case disabled
     case unknown
 }
 
@@ -23,6 +25,7 @@ public struct LaunchServiceItem: Identifiable, Hashable, Sendable {
     public let type: LaunchServiceType
     public let bundlePath: String?
     public let loadState: LaunchServiceLoadState
+    public let isSelfProtected: Bool
 
     public init(
         label: String,
@@ -41,8 +44,12 @@ public struct LaunchServiceItem: Identifiable, Hashable, Sendable {
         self.pid = pid
         self.type = type
         self.bundlePath = bundlePath
+        self.isSelfProtected = SelfProtection.shared.isProtectedPath(path)
+            || SelfProtection.shared.isProtectedIdentifier(label)
         if let loadState {
             self.loadState = loadState
+        } else if status == "Disabled" {
+            self.loadState = .disabled
         } else if status == "Not Loaded" {
             self.loadState = .unloaded
         } else if status.lowercased().hasPrefix("unknown") {
@@ -53,11 +60,11 @@ public struct LaunchServiceItem: Identifiable, Hashable, Sendable {
     }
 
     public var isLoaded: Bool { loadState == .loaded }
+    public var isDisabled: Bool { loadState == .disabled }
     public var isLoadStatusUnknown: Bool { loadState == .unknown }
     public var isRunning: Bool { pid != nil }
     public var isSystemProtected: Bool { path.hasPrefix("/System/") || (bundlePath?.hasPrefix("/System/") ?? false) }
     public var isInsideAppBundle: Bool { path.contains(".app/Contents/") }
-    public var isSelfProtected: Bool { SelfProtection.shared.isProtectedPath(path) || SelfProtection.shared.isProtectedIdentifier(label) }
     public var canRemove: Bool { !isSystemProtected && !isInsideAppBundle && !isSelfProtected }
 
     public var launchctlNeedsRoot: Bool {
@@ -71,6 +78,8 @@ public struct LaunchServiceItem: Identifiable, Hashable, Sendable {
             return status == "0" ? "LOADED" : "ERR \(status)"
         case .unloaded:
             return "UNLOADED"
+        case .disabled:
+            return "DISABLED"
         case .unknown:
             return "UNKNOWN (sudo)"
         }
@@ -87,6 +96,8 @@ public enum ServiceScanner {
     private struct RuntimeSnapshot: Sendable {
         var user: [String: RuntimeEntry] = [:]
         var system: [String: RuntimeEntry] = [:]
+        var userDisabled: Set<String> = []
+        var systemDisabled: Set<String> = []
         var userQuerySucceeded: Bool = false
         var systemQuerySucceeded: Bool = false
     }
@@ -114,6 +125,46 @@ public enum ServiceScanner {
 
     public static func unloadService(_ item: LaunchServiceItem) async -> (success: Bool, message: String) {
         await runServiceAction(item: item, action: "unload")
+    }
+
+    /// Toggles a service whose load state was `.unknown` (e.g. root LaunchDaemon when non-interactive sudo failed):
+    /// probes actual runtime state via `launchctl list <label>` under sudo, then unloads if loaded or loads if unloaded.
+    public static func toggleUnknownService(_ item: LaunchServiceItem) async -> (success: Bool, actionLabel: String, message: String) {
+        await Task.detached(priority: .userInitiated) {
+            let needsRoot = item.launchctlNeedsRoot
+            let domain = needsRoot ? "system" : "gui/\(getuid())"
+            let hasFile = !item.path.isEmpty && item.path != "Runtime Only"
+            let qPath = shellQuote(item.path)
+            let qLabel = shellQuote(item.label)
+
+            let unloadCmd = hasFile
+                ? "/bin/launchctl bootout \(domain) \(qPath) 2>&1 || /bin/launchctl unload \(qPath) 2>&1"
+                : "/bin/launchctl disable \(domain)/\(qLabel) 2>&1"
+            let loadCmd = hasFile
+                ? "/bin/launchctl bootstrap \(domain) \(qPath) 2>&1 || /bin/launchctl load \(qPath) 2>&1"
+                : "/bin/launchctl enable \(domain)/\(qLabel) 2>&1"
+
+            let combined = """
+            if /bin/launchctl list \(qLabel) >/dev/null 2>&1; then
+                echo "__MCL_ACTION=Unloading__"
+                \(unloadCmd)
+            else
+                echo "__MCL_ACTION=Loading__"
+                \(loadCmd)
+            fi
+            """
+            let res = executeLaunchctl(combined, needsSudo: needsRoot, reason: "Toggle service \(item.label)")
+            var actionLabel = "Toggling"
+            var cleanLines: [String] = []
+            for line in res.1.components(separatedBy: .newlines) {
+                if line.hasPrefix("__MCL_ACTION=") && line.hasSuffix("__") {
+                    actionLabel = String(line.dropFirst("__MCL_ACTION=".count).dropLast(2))
+                } else if !line.isEmpty {
+                    cleanLines.append(line)
+                }
+            }
+            return (res.0, actionLabel, cleanLines.joined(separator: "\n"))
+        }.value
     }
 
     public static func removeService(_ item: LaunchServiceItem) async -> (success: Bool, message: String) {
@@ -176,13 +227,22 @@ public enum ServiceScanner {
             let cmd: String
             switch action {
             case "load":
-                cmd = hasFile
-                    ? "/bin/launchctl bootstrap \(domain) \(qPath) 2>&1 || /bin/launchctl load \(qPath) 2>&1"
-                    : "/bin/launchctl enable \(domain)/\(qLabel) 2>&1"
+                if item.type == .loginItem {
+                    cmd = "/bin/launchctl enable \(domain)/\(qLabel) 2>&1"
+                } else if hasFile {
+                    let enablePrefix = item.isDisabled ? "/bin/launchctl enable \(domain)/\(qLabel) >/dev/null 2>&1 ; " : ""
+                    cmd = "\(enablePrefix)/bin/launchctl bootstrap \(domain) \(qPath) 2>&1 || /bin/launchctl load \(qPath) 2>&1"
+                } else {
+                    cmd = "/bin/launchctl enable \(domain)/\(qLabel) 2>&1"
+                }
             case "unload":
-                cmd = hasFile
-                    ? "/bin/launchctl bootout \(domain) \(qPath) 2>&1 || /bin/launchctl unload \(qPath) 2>&1"
-                    : "/bin/launchctl disable \(domain)/\(qLabel) 2>&1"
+                if item.type == .loginItem {
+                    cmd = "/bin/launchctl disable \(domain)/\(qLabel) 2>&1"
+                } else if hasFile {
+                    cmd = "/bin/launchctl bootout \(domain) \(qPath) 2>&1 || /bin/launchctl unload \(qPath) 2>&1"
+                } else {
+                    cmd = "/bin/launchctl disable \(domain)/\(qLabel) 2>&1"
+                }
             default:
                 return (false, "Unknown action")
             }
@@ -235,6 +295,33 @@ public enum ServiceScanner {
         if sys.succeeded {
             snapshot.systemQuerySucceeded = true
             parseLaunchctlList(sys.stdout, context: "system", into: &snapshot.system)
+        } else {
+            // Non-root fallback: `launchctl print system` reports loaded system daemons & PIDs without sudo on macOS
+            let printSys = ProcessRunner.runSync(
+                executable: "/bin/launchctl",
+                arguments: ["print", "system"],
+                environment: ProcessRunner.systemEnvironment
+            )
+            if printSys.succeeded && parseLaunchctlPrintSystem(printSys.stdout, into: &snapshot.system) {
+                snapshot.systemQuerySucceeded = true
+            }
+        }
+        let userDisabledRes = ProcessRunner.runSync(
+            executable: "/bin/launchctl",
+            arguments: ["print-disabled", "gui/\(getuid())"],
+            environment: ProcessRunner.systemEnvironment
+        )
+        if userDisabledRes.succeeded {
+            snapshot.userDisabled = parseLaunchctlDisabledLabels(userDisabledRes.stdout)
+        }
+
+        let sysDisabledRes = ProcessRunner.runSync(
+            executable: "/bin/launchctl",
+            arguments: ["print-disabled", "system"],
+            environment: ProcessRunner.systemEnvironment
+        )
+        if sysDisabledRes.succeeded {
+            snapshot.systemDisabled = parseLaunchctlDisabledLabels(sysDisabledRes.stdout)
         }
         return snapshot
     }
@@ -248,6 +335,9 @@ public enum ServiceScanner {
             if let rt = runtime.system[label] ?? runtime.user[label] {
                 return (rt.status, rt.pid, .loaded)
             }
+            if runtime.systemDisabled.contains(label) {
+                return ("Disabled", nil, .disabled)
+            }
             if !runtime.systemQuerySucceeded {
                 return ("Unknown (sudo)", nil, .unknown)
             }
@@ -256,6 +346,9 @@ public enum ServiceScanner {
             if let rt = runtime.user[label] ?? runtime.system[label] {
                 return (rt.status, rt.pid, .loaded)
             }
+            if runtime.userDisabled.contains(label) || runtime.systemDisabled.contains(label) {
+                return ("Disabled", nil, .disabled)
+            }
             if !runtime.userQuerySucceeded {
                 return ("Unknown", nil, .unknown)
             }
@@ -263,15 +356,112 @@ public enum ServiceScanner {
         }
     }
 
-    private static func parseLaunchctlList(_ output: String, context: String, into map: inout [String: RuntimeEntry]) {
-        for line in output.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix("PID") { continue }
-            let cols = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-            guard cols.count >= 3 else { continue }
-            let pid = cols[0] == "-" ? nil : cols[0]
-            map[cols[2]] = RuntimeEntry(pid: pid, status: cols[1], context: context)
+    /// Parses `launchctl print-disabled <domain>` output (`"com.example.foo" => disabled` / `=> true`).
+    internal static func parseLaunchctlDisabledLabels(_ output: String) -> Set<String> {
+        var disabled = Set<String>()
+        for rawLine in output.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let arrowRange = trimmed.range(of: "=>") else { continue }
+            let rawKey = trimmed[..<arrowRange.lowerBound]
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let value = trimmed[arrowRange.upperBound...]
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            guard !rawKey.isEmpty else { continue }
+            if value == "disabled" || value == "true" {
+                disabled.insert(rawKey)
+            }
         }
+        return disabled
+    }
+
+    internal static func parseLaunchctlListEntries(_ output: String) -> [(label: String, pid: String?, status: String)] {
+        var entries: [(label: String, pid: String?, status: String)] = []
+        for rawLine in output.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("PID") { continue }
+
+            // `launchctl list` separates columns with tabs (`PID\tStatus\tLabel`), preserving spaces inside Label
+            let tabCols = trimmed.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            if tabCols.count == 3 {
+                let rawPid = tabCols[0].trimmingCharacters(in: .whitespaces)
+                let rawStatus = tabCols[1].trimmingCharacters(in: .whitespaces)
+                let label = tabCols[2].trimmingCharacters(in: .whitespaces)
+                guard !label.isEmpty else { continue }
+                entries.append((label: label, pid: rawPid == "-" ? nil : rawPid, status: rawStatus))
+                continue
+            }
+
+            // Fallback for space-separated test/mock output: split first two columns, keep remainder as Label
+            let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 3 else { continue }
+            let rawPid = String(parts[0])
+            let rawStatus = String(parts[1])
+            let label = String(parts[2]).trimmingCharacters(in: .whitespaces)
+            guard !label.isEmpty else { continue }
+            entries.append((label: label, pid: rawPid == "-" ? nil : rawPid, status: rawStatus))
+        }
+        return entries
+    }
+
+    private static func parseLaunchctlList(_ output: String, context: String, into map: inout [String: RuntimeEntry]) {
+        for entry in parseLaunchctlListEntries(output) {
+            map[entry.label] = RuntimeEntry(pid: entry.pid, status: entry.status, context: context)
+        }
+    }
+
+    /// Parses the `services = { ... }` section from `launchctl print system` (works without sudo on macOS).
+    /// Format per line: `<pid_or_0> <last_exit_or_->\t<label>`
+    @discardableResult
+    internal static func parseLaunchctlPrintSystemEntries(_ output: String) -> [(label: String, pid: String?, status: String)] {
+        var entries: [(label: String, pid: String?, status: String)] = []
+        var inServicesBlock = false
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inServicesBlock {
+                if trimmed == "services = {" {
+                    inServicesBlock = true
+                }
+                continue
+            }
+            if trimmed == "}" {
+                break
+            }
+            guard !trimmed.isEmpty else { continue }
+            // Split on first tab when present to preserve spaces in labels
+            if let tabIdx = trimmed.firstIndex(of: "\t") {
+                let left = trimmed[..<tabIdx].split(omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                let label = trimmed[trimmed.index(after: tabIdx)...].trimmingCharacters(in: .whitespaces)
+                guard left.count >= 2, !label.isEmpty else { continue }
+                let pidToken = String(left[0])
+                let statusToken = String(left[1])
+                let pid = (pidToken == "0" || pidToken == "-") ? nil : pidToken
+                let status = statusToken == "-" ? "0" : statusToken
+                entries.append((label: label, pid: pid, status: status))
+            } else {
+                let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                guard parts.count == 3 else { continue }
+                let pidToken = String(parts[0])
+                let statusToken = String(parts[1])
+                let label = String(parts[2]).trimmingCharacters(in: .whitespaces)
+                guard !label.isEmpty else { continue }
+                let pid = (pidToken == "0" || pidToken == "-") ? nil : pidToken
+                let status = statusToken == "-" ? "0" : statusToken
+                entries.append((label: label, pid: pid, status: status))
+            }
+        }
+        return entries
+    }
+
+    private static func parseLaunchctlPrintSystem(_ output: String, into map: inout [String: RuntimeEntry]) -> Bool {
+        let parsed = parseLaunchctlPrintSystemEntries(output)
+        guard !parsed.isEmpty else { return false }
+        for entry in parsed {
+            map[entry.label] = RuntimeEntry(pid: entry.pid, status: entry.status, context: "system")
+        }
+        return true
     }
 
     private static func collectSystemLabels() -> Set<String> {
@@ -280,9 +470,13 @@ public enum ServiceScanner {
         for dir in ["/System/Library/LaunchAgents", "/System/Library/LaunchDaemons"] {
             guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for f in files where f.hasSuffix(".plist") {
-                let full = "\(dir)/\(f)"
-                if let label = readLabel(at: full) { labels.insert(label) }
-                labels.insert(String(f.dropLast(6)))
+                let stem = String(f.dropLast(6))
+                labels.insert(stem)
+                // `com.apple.*` is already skipped unconditionally; avoid parsing hundreds of Apple plists on every scan
+                if !f.lowercased().hasPrefix("com.apple.") {
+                    let full = "\(dir)/\(f)"
+                    if let label = readLabel(at: full) { labels.insert(label) }
+                }
             }
         }
         return labels
@@ -314,39 +508,93 @@ public enum ServiceScanner {
         return items
     }
 
+    private static func collectEmbeddedAppPaths(
+        in dirPath: String,
+        depth: Int,
+        maxDepth: Int,
+        into results: inout [String],
+        seenPaths: inout Set<String>
+    ) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return }
+        for entry in entries where !entry.hasPrefix(".") {
+            let fullPath = (dirPath as NSString).appendingPathComponent(entry)
+            let url = URL(fileURLWithPath: fullPath).standardizedFileURL
+            if url.isSymlink || url.path.hasPrefix("/System/") { continue }
+
+            let lowerEntry = entry.lowercased()
+            if lowerEntry.hasSuffix(".app") {
+                if seenPaths.insert(url.path.lowercased()).inserted {
+                    results.append(url.path)
+                }
+            } else if depth < maxDepth {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue,
+                   !lowerEntry.hasSuffix(".bundle"), !lowerEntry.hasSuffix(".framework") {
+                    collectEmbeddedAppPaths(in: fullPath, depth: depth + 1, maxDepth: maxDepth, into: &results, seenPaths: &seenPaths)
+                }
+            }
+        }
+    }
+
     private static func scanEmbeddedAppPlists(runtime: RuntimeSnapshot, existingLabels: Set<String>) -> [LaunchServiceItem] {
         let fm = FileManager.default
         var items: [LaunchServiceItem] = []
+        var seenLabels = existingLabels
+        var appPaths: [String] = []
+        var seenAppPaths = Set<String>()
 
         for base in ConfigStore.shared.current.expandedAppFolders {
-            guard let apps = try? fm.contentsOfDirectory(atPath: base) else { continue }
-            for app in apps where app.hasSuffix(".app") {
-                let appPath = "\(base)/\(app)"
-                let subdirs = [
-                    "\(appPath)/Contents/Library/LaunchAgents",
-                    "\(appPath)/Contents/Library/LaunchDaemons",
-                    "\(appPath)/Contents/Resources/LaunchAgents",
-                    "\(appPath)/Contents/Resources/LaunchDaemons"
-                ]
-                for sub in subdirs {
-                    guard let files = try? fm.contentsOfDirectory(atPath: sub) else { continue }
-                    for f in files where f.hasSuffix(".plist") {
-                        let full = "\(sub)/\(f)"
-                        let label = readLabel(at: full) ?? String(f.dropLast(6))
-                        if existingLabels.contains(label) { continue }
-                        let type: LaunchServiceType = sub.contains("LaunchDaemons") ? .daemon : .agent
-                        let loadInfo = resolveLoadInfo(label: label, type: type, runtime: runtime)
-                        items.append(LaunchServiceItem(
-                            label: label,
-                            path: full,
-                            domain: type == .daemon ? "global" : "user",
-                            status: loadInfo.status,
-                            pid: loadInfo.pid,
-                            type: type,
-                            bundlePath: appPath,
-                            loadState: loadInfo.loadState
-                        ))
-                    }
+            collectEmbeddedAppPaths(in: base, depth: 0, maxDepth: 2, into: &appPaths, seenPaths: &seenAppPaths)
+        }
+
+        for appPath in appPaths {
+            let subdirs = [
+                "\(appPath)/Contents/Library/LaunchAgents",
+                "\(appPath)/Contents/Library/LaunchDaemons",
+                "\(appPath)/Contents/Resources/LaunchAgents",
+                "\(appPath)/Contents/Resources/LaunchDaemons"
+            ]
+            for sub in subdirs {
+                guard let files = try? fm.contentsOfDirectory(atPath: sub) else { continue }
+                for f in files where f.hasSuffix(".plist") {
+                    let full = "\(sub)/\(f)"
+                    let label = readLabel(at: full) ?? String(f.dropLast(6))
+                    guard seenLabels.insert(label).inserted else { continue }
+                    let type: LaunchServiceType = sub.contains("LaunchDaemons") ? .daemon : .agent
+                    let loadInfo = resolveLoadInfo(label: label, type: type, runtime: runtime)
+                    items.append(LaunchServiceItem(
+                        label: label,
+                        path: full,
+                        domain: type == .daemon ? "global" : "user",
+                        status: loadInfo.status,
+                        pid: loadInfo.pid,
+                        type: type,
+                        bundlePath: appPath,
+                        loadState: loadInfo.loadState
+                    ))
+                }
+            }
+            // Modern macOS Login Items (`Contents/Library/LoginItems/*.app`)
+            let loginItemsDir = "\(appPath)/Contents/Library/LoginItems"
+            if let loginApps = try? fm.contentsOfDirectory(atPath: loginItemsDir) {
+                for entry in loginApps where !entry.hasPrefix(".") && entry.lowercased().hasSuffix(".app") {
+                    let itemPath = "\(loginItemsDir)/\(entry)"
+                    guard !isSymlinkAtPath(itemPath) else { continue }
+                    let plistPath = "\(itemPath)/Contents/Info.plist"
+                    let label = readBundleIdentifier(at: plistPath) ?? String(entry.dropLast(4))
+                    guard !label.isEmpty, seenLabels.insert(label).inserted else { continue }
+                    let loadInfo = resolveLoadInfo(label: label, type: .loginItem, runtime: runtime)
+                    items.append(LaunchServiceItem(
+                        label: label,
+                        path: itemPath,
+                        domain: "user",
+                        status: loadInfo.status,
+                        pid: loadInfo.pid,
+                        type: .loginItem,
+                        bundlePath: appPath,
+                        loadState: loadInfo.loadState
+                    ))
                 }
             }
         }
@@ -396,5 +644,15 @@ public enum ServiceScanner {
             return nil
         }
         return label
+    }
+
+    private static func readBundleIdentifier(at plistPath: String) -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let bid = (plist["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bid.isEmpty else {
+            return nil
+        }
+        return bid
     }
 }

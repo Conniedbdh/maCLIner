@@ -71,12 +71,23 @@ public struct AppRelatedFile: Identifiable, Hashable, Sendable {
     public let category: AppFileCategory
     public let size: Int64
     public let isProtected: Bool
+    public let isSelfProtected: Bool
+    public let matchReason: String?
 
-    public init(url: URL, category: AppFileCategory, size: Int64, isProtected: Bool = false) {
+    public init(
+        url: URL,
+        category: AppFileCategory,
+        size: Int64,
+        isProtected: Bool = false,
+        isSelfProtected: Bool = false,
+        matchReason: String? = nil
+    ) {
         self.url = url
         self.category = category
         self.size = size
         self.isProtected = isProtected
+        self.isSelfProtected = isSelfProtected
+        self.matchReason = matchReason
     }
 }
 
@@ -137,9 +148,8 @@ public enum AppScanner {
     /// Scans configured application folders and returns alphabetically sorted apps.
     public static func scanApps(folders: [String]? = nil) async -> [AppInfo] {
         let targetFolders = folders ?? ConfigStore.shared.current.expandedAppFolders
-        let caskTable = buildCaskLookupTable()
 
-        let (appURLs, runningSnapshot): ([URL], [String]) = await Task.detached(priority: .userInitiated) {
+        let (appURLs, runningSnapshot, caskTable): ([URL], [String], [String: String]) = await Task.detached(priority: .userInitiated) {
             var urls: [URL] = []
             var seenPaths = Set<String>()
             let fm = FileManager.default
@@ -150,7 +160,8 @@ public enum AppScanner {
                 collectApps(in: expanded, depth: 0, maxDepth: 2, into: &urls, seen: &seenPaths)
             }
             let running = runningExecutablePaths()
-            return (urls, running)
+            let casks = buildCaskLookupTable()
+            return (urls, running, casks)
         }.value
 
         let inspected = await parallelMap(appURLs, maxConcurrency: 8) { url -> AppInfo? in
@@ -177,7 +188,7 @@ public enum AppScanner {
             let fullPath = (dirPath as NSString).appendingPathComponent(entry)
             let url = URL(fileURLWithPath: fullPath).standardizedFileURL
 
-            if entry.hasSuffix(".app") {
+            if entry.lowercased().hasSuffix(".app") {
                 if isExcludedSystemApp(url) || url.isSymlink {
                     continue
                 }
@@ -187,8 +198,9 @@ public enum AppScanner {
             } else if depth < maxDepth {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue, !url.isSymlink {
+                    let lowerEntry = entry.lowercased()
                     // Don't recurse inside bundles or Utilities system folders unless configured
-                    if !entry.hasSuffix(".bundle") && !entry.hasSuffix(".framework") && entry != "Utilities" {
+                    if !lowerEntry.hasSuffix(".bundle") && !lowerEntry.hasSuffix(".framework") && entry != "Utilities" {
                         collectApps(in: fullPath, depth: depth + 1, maxDepth: maxDepth, into: &results, seen: &seen)
                     }
                 }
@@ -263,8 +275,9 @@ public enum AppScanner {
         let isSteam = fm.fileExists(atPath: url.appendingPathComponent("Contents/MacOS/run.sh").path)
 
         let size = totalSizeOnDisk(for: url)
-        let entitlements = extractEntitlements(for: bundleURL.path)
-        let teamId = extractTeamIdentifier(for: bundleURL.path)
+        let signing = extractSigningMetadata(for: bundleURL.path)
+        let entitlements = signing.entitlements
+        let teamId = signing.teamIdentifier
 
         let caskName = caskTable[url.lastPathComponent.lowercased()]
             ?? caskTable[appName.lowercased()]
@@ -296,25 +309,66 @@ public enum AppScanner {
         )
     }
 
-    /// Fast lookup of installed Homebrew Casks -> app bundle names from `/opt/homebrew/Caskroom` (Apple Silicon).
+    /// Fast lookup of installed Homebrew Casks -> app bundle names from `/opt/homebrew/Caskroom` (Apple Silicon)
+    /// and `/usr/local/Caskroom`, reading both direct `.app` bundles and `.metadata` cask manifests.
     public static func buildCaskLookupTable() -> [String: String] {
         var map: [String: String] = [:]
         let fm = FileManager.default
         let caskroomPaths = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"]
+
+        func registerAppName(_ rawAppName: String, for cask: String) {
+            let trimmed = rawAppName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let leaf = (trimmed as NSString).lastPathComponent
+            guard leaf.lowercased().hasSuffix(".app") else { return }
+            map[leaf.lowercased()] = cask
+            let stripped = String(leaf.dropLast(4)).lowercased()
+            if !stripped.isEmpty {
+                map[stripped] = cask
+            }
+        }
 
         for root in caskroomPaths {
             guard let casks = try? fm.contentsOfDirectory(atPath: root) else { continue }
             for cask in casks where !cask.hasPrefix(".") {
                 let caskDir = "\(root)/\(cask)"
                 map[cask.lowercased()] = cask
-                guard let versions = try? fm.contentsOfDirectory(atPath: caskDir) else { continue }
-                for ver in versions where !ver.hasPrefix(".") {
-                    let verDir = "\(caskDir)/\(ver)"
-                    guard let items = try? fm.contentsOfDirectory(atPath: verDir) else { continue }
-                    for item in items where item.hasSuffix(".app") {
-                        map[item.lowercased()] = cask
-                        let stripped = String(item.dropLast(4)).lowercased()
-                        map[stripped] = cask
+
+                // 1. Direct `.app` bundles still inside version dirs (e.g. symlinked or unmoved casks)
+                if let versions = try? fm.contentsOfDirectory(atPath: caskDir) {
+                    for ver in versions where !ver.hasPrefix(".") {
+                        let verDir = "\(caskDir)/\(ver)"
+                        guard let items = try? fm.contentsOfDirectory(atPath: verDir) else { continue }
+                        for item in items where item.lowercased().hasSuffix(".app") {
+                            registerAppName(item, for: cask)
+                        }
+                    }
+                }
+
+                // 2. `.metadata/<ver>/<ts>/Casks/<cask>.{json,rb}` manifests (Homebrew moves `.app` into /Applications)
+                let metadataDir = "\(caskDir)/.metadata"
+                if let metaVersions = try? fm.contentsOfDirectory(atPath: metadataDir) {
+                    for ver in metaVersions where !ver.hasPrefix(".") {
+                        let verMetaDir = "\(metadataDir)/\(ver)"
+                        guard let timestamps = try? fm.contentsOfDirectory(atPath: verMetaDir) else { continue }
+                        for ts in timestamps.sorted().reversed() where !ts.hasPrefix(".") {
+                            let casksMetaDir = "\(verMetaDir)/\(ts)/Casks"
+                            guard let manifestFiles = try? fm.contentsOfDirectory(atPath: casksMetaDir) else { continue }
+                            for mf in manifestFiles where !mf.hasPrefix(".") {
+                                let mfPath = "\(casksMetaDir)/\(mf)"
+                                let lowerMF = mf.lowercased()
+                                if lowerMF.hasSuffix(".json") {
+                                    for appArtifact in parseCaskMetadataJSONApps(atPath: mfPath) {
+                                        registerAppName(appArtifact, for: cask)
+                                    }
+                                } else if lowerMF.hasSuffix(".rb") {
+                                    for appArtifact in parseCaskMetadataRubyApps(atPath: mfPath) {
+                                        registerAppName(appArtifact, for: cask)
+                                    }
+                                }
+                            }
+                            break
+                        }
                     }
                 }
             }
@@ -322,28 +376,99 @@ public enum AppScanner {
         return map
     }
 
-    public static func extractEntitlements(for appPath: String) -> [String] {
+    /// Extracts `.app` artifact filenames (e.g. `"Visual Studio Code.app"`) from a Homebrew Cask `.json` metadata file.
+    public static func parseCaskMetadataJSONApps(atPath path: String) -> [String] {
+        guard isNonDatalessRegularFile(atPath: path),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let artifacts = root["artifacts"] as? [Any] else {
+            return []
+        }
+        return extractAppArtifactsFromJSON(artifacts)
+    }
+
+    /// Parses Homebrew Cask JSON `artifacts` arrays into `.app` target names.
+    public static func extractAppArtifactsFromJSON(_ artifacts: [Any]) -> [String] {
+        var apps: [String] = []
+        for entry in artifacts {
+            guard let dict = entry as? [String: Any], let appEntries = dict["app"] as? [Any] else { continue }
+            var primary: String? = nil
+            var target: String? = nil
+            for item in appEntries {
+                if let str = item as? String, str.lowercased().hasSuffix(".app") {
+                    if primary == nil { primary = str }
+                } else if let opts = item as? [String: Any], let tgt = opts["target"] as? String {
+                    target = tgt
+                }
+            }
+            if let t = target, t.lowercased().hasSuffix(".app") {
+                apps.append(t)
+            }
+            if let p = primary {
+                apps.append(p)
+            }
+        }
+        return apps
+    }
+
+    /// Extracts `.app` artifact filenames from a Homebrew Cask `.rb` metadata file (e.g. `app "Google Chrome.app"`).
+    public static func parseCaskMetadataRubyApps(atPath path: String) -> [String] {
+        guard isNonDatalessRegularFile(atPath: path),
+              let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return []
+        }
+        return extractAppArtifactsFromRuby(text)
+    }
+
+    private static let rubyCaskAppRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:^|\s)app\s+["']([^"']+\.app)["'](?:\s*,\s*target:\s*["']([^"']+\.app)["'])?"#,
+        options: [.anchorsMatchLines, .caseInsensitive]
+    )
+
+    public static func extractAppArtifactsFromRuby(_ content: String) -> [String] {
+        var apps: [String] = []
+        guard let regex = rubyCaskAppRegex else {
+            return []
+        }
+        let ns = content as NSString
+        let matches = regex.matches(in: content, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            if match.range(at: 2).location != NSNotFound {
+                apps.append(ns.substring(with: match.range(at: 2)))
+            }
+            if match.range(at: 1).location != NSNotFound {
+                apps.append(ns.substring(with: match.range(at: 1)))
+            }
+        }
+        return apps
+    }
+
+    /// Single-pass Security signing extraction returning both entitlements (plus `Contents/MacOS` executables)
+    /// and `TeamIdentifier` without invoking `SecCodeCopySigningInformation` twice.
+    public static func extractSigningMetadata(for appPath: String) -> (entitlements: [String], teamIdentifier: String?) {
         autoreleasepool {
+            var results: [String] = []
+            var teamId: String? = nil
+
             let appURL = URL(fileURLWithPath: appPath) as CFURL
             var staticCode: SecStaticCode?
-            guard SecStaticCodeCreateWithPath(appURL, [], &staticCode) == errSecSuccess,
-                  let code = staticCode else {
-                return []
-            }
-
-            var info: CFDictionary?
-            guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: 1 << 2), &info) == errSecSuccess,
-                  let dict = info as? [String: Any],
-                  let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
-                return []
-            }
-
-            var results: [String] = []
-            if let groups = entitlements["com.apple.security.application-groups"] as? [String] {
-                results.append(contentsOf: groups)
-            }
-            if let icloud = entitlements["com.apple.developer.icloud-container-identifiers"] as? [String] {
-                results.append(contentsOf: icloud)
+            if SecStaticCodeCreateWithPath(appURL, [], &staticCode) == errSecSuccess,
+               let code = staticCode {
+                var info: CFDictionary?
+                if SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+                   let dict = info as? [String: Any] {
+                    if let team = dict[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
+                        teamId = team
+                    }
+                    if let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] {
+                        if let groups = entitlements["com.apple.security.application-groups"] as? [String] {
+                            results.append(contentsOf: groups)
+                        }
+                        if let icloud = entitlements["com.apple.developer.icloud-container-identifiers"] as? [String] {
+                            results.append(contentsOf: icloud)
+                        }
+                    }
+                }
             }
 
             let excludedNames: Set<String> = [
@@ -371,26 +496,12 @@ public enum AppScanner {
                     }
                 }
             }
-            return results
+            return (results, teamId)
         }
     }
 
-    public static func extractTeamIdentifier(for appPath: String) -> String? {
-        autoreleasepool {
-            let appURL = URL(fileURLWithPath: appPath) as CFURL
-            var staticCode: SecStaticCode?
-            guard SecStaticCodeCreateWithPath(appURL, [], &staticCode) == errSecSuccess,
-                  let code = staticCode else {
-                return nil
-            }
-            var info: CFDictionary?
-            guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-                  let dict = info as? [String: Any],
-                  let team = dict[kSecCodeInfoTeamIdentifier as String] as? String else {
-                return nil
-            }
-            return team
-        }
+    public static func extractEntitlements(for appPath: String) -> [String] {
+        extractSigningMetadata(for: appPath).entitlements
     }
 
     /// Lightweight read-only inventory of `.app` bundles in reference-only folders such as
@@ -468,8 +579,14 @@ public enum AppScanner {
         let buildVer = (infoDict["CFBundleVersion"] as? String) ?? ""
         let version = shortVer.isEmpty ? buildVer : shortVer
 
+        let signing = extractSigningMetadata(for: bundleURL.path)
         var extraIdentifiers: [String] = []
         var seenExtra = Set<String>()
+        for ent in signing.entitlements {
+            if seenExtra.insert(ent.lowercased()).inserted {
+                extraIdentifiers.append(ent)
+            }
+        }
         if let executable = infoDict["CFBundleExecutable"] as? String,
            executable.count >= 5,
            seenExtra.insert(executable.lowercased()).inserted {
@@ -490,7 +607,7 @@ public enum AppScanner {
             isSystemFolder: !url.path.hasPrefix(homePath),
             bundleSize: 0,
             entitlements: extraIdentifiers,
-            teamIdentifier: nil,
+            teamIdentifier: signing.teamIdentifier,
             isRestricted: true
         )
     }
@@ -548,13 +665,13 @@ public enum AppScanner {
             let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
             if count > 0 {
                 let limit = min(Int(count), pids.count)
+                var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
                 for i in 0..<limit {
                     let pid = pids[i]
                     guard pid > 1, pid != selfPid else { continue }
-                    var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
                     let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
                     if len > 0 {
-                        let bytes = pathBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                        let bytes = pathBuf.prefix(Int(len)).map { UInt8(bitPattern: $0) }
                         if let execPath = String(bytes: bytes, encoding: .utf8),
                            matchesBundlePrefixes(execPath, prefixes: prefixes) {
                             matchingPids.insert(pid)
@@ -598,12 +715,6 @@ public enum AppScanner {
             }
             usleep(75_000)
         }
-    }
-
-    /// Boots out user LaunchAgents immediately and returns a privileged `preCommand` for any
-    /// `/Library/LaunchDaemons/*.plist` targets.
-    public static func bootoutLaunchServices(for urls: [URL]) -> String? {
-        prepareLaunchServiceBootout(for: urls)
     }
 
     // MARK: - Embedded App Extensions & Hard-Timeout Spotlight Inventory
@@ -715,7 +826,7 @@ public enum AppScanner {
 
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            outBox.set((try? outPipe.fileHandleForReading.readToEnd()) ?? Data())
             readGroup.leave()
         }
 
@@ -796,13 +907,6 @@ public enum AppScanner {
             }
         }
         return false
-    }
-
-    private static func isNonDatalessRegularFile(atPath path: String) -> Bool {
-        var st = Darwin.stat()
-        guard stat(path, &st) == 0 else { return false }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
-        return (st.st_flags & UInt32(SF_DATALESS)) == 0
     }
 }
 
@@ -1309,19 +1413,9 @@ public enum SteamLibraryScanner {
         return fm.fileExists(atPath: steamappsPath, isDirectory: &isDir) && isDir.boolValue
     }
 
-    private static func isNonDatalessRegularFile(atPath path: String) -> Bool {
-        var st = Darwin.stat()
-        guard stat(path, &st) == 0 else { return false }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
-        return (st.st_flags & UInt32(SF_DATALESS)) == 0
-    }
-
     private static func readSmallNonDatalessTextFile(atPath path: String, maxBytes: Int64 = 4 * 1024 * 1024) -> String? {
-        var st = Darwin.stat()
-        guard stat(path, &st) == 0 else { return nil }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        guard (st.st_flags & UInt32(SF_DATALESS)) == 0 else { return nil }
-        guard st.st_size > 0 && Int64(st.st_size) <= maxBytes else { return nil }
+        let info = regularNonDatalessFileInfo(atPath: path, followSymlinks: true)
+        guard info.isRegular, info.size > 0 && info.size <= maxBytes else { return nil }
         return try? String(contentsOfFile: path, encoding: .utf8)
     }
 

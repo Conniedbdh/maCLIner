@@ -3,14 +3,23 @@ import MclCore
 import MclTUI
 
 extension AppController {
-    func loadApps(force: Bool) async {
-        guard !state.appsLoading else { return }
+    func startAppsLoad(force: Bool) {
+        if state.appsLoading && !force { return }
         state.appsLoading = true
-        let scanned = await AppScanner.scanApps()
-        state.apps = scanned
-        state.appsLoaded = true
-        state.appsLoading = false
-        clampCursor(for: .apps, count: state.activeTab == .apps ? currentVisibleRowCount() : state.apps.count)
+        scans.run(.apps) { [weak self] isCurrent in
+            if force { await SystemInventoryCache.shared.invalidateUserInventory() }
+            let scanned = await AppScanner.scanApps()
+            guard let self, isCurrent() else { return }
+            self.state.apps = scanned
+            self.state.appsLoaded = true
+            self.state.appsLoading = false
+            self.clampCursor(for: .apps, count: self.state.activeTab == .apps ? self.currentVisibleRowCount() : self.state.apps.count)
+        }
+    }
+
+    func loadApps(force: Bool) async {
+        startAppsLoad(force: force)
+        await scans.wait(.apps)
     }
 
     func toggleAppsSelectionAtCursor() {
@@ -46,6 +55,26 @@ extension AppController {
         }
     }
 
+    func startAppDetailScan(for app: AppInfo, force: Bool = false) {
+        let appsSnapshot = state.apps
+        state.appDetailLoading = true
+        scans.run(.appDetail) { [weak self] isCurrent in
+            if force { await SystemInventoryCache.shared.invalidateUserInventory() }
+            let steamGames = await SystemInventoryCache.shared.steamGames()
+            guard isCurrent() else { return }
+            let files: [AppRelatedFile] = await Task.detached(priority: .userInitiated) {
+                let fetcher = AppPathsFetcher(appInfo: app, allApps: appsSnapshot, steamGames: steamGames)
+                return await fetcher.findRelatedFiles()
+            }.value
+            guard let self, isCurrent(), self.state.activeAppDetail?.id == app.id else { return }
+            self.state.appDetailFiles = files
+            self.state.appDetailSelectedIds = Set(files.filter { !$0.isProtected }.map(\.id))
+            self.state.appDetailLoading = false
+            self.state.appDetailCursor = files.isEmpty ? 0 : min(self.state.appDetailCursor, files.count - 1)
+            if files.isEmpty { self.state.appDetailScroll = 0 }
+        }
+    }
+
     func handleAppsEnterOrDrillDown() {
         let cur = state.currentCursor
         if state.activeAppDetail != nil {
@@ -61,15 +90,7 @@ extension AppController {
         state.appDetailSelectedIds = []
         state.appDetailCursor = 0
         state.appDetailScroll = 0
-        state.appDetailLoading = true
-        Task {
-            let fetcher = AppPathsFetcher(appInfo: app, allApps: self.state.apps)
-            let files = await fetcher.findRelatedFiles()
-            guard self.state.activeAppDetail?.id == app.id else { return }
-            self.state.appDetailFiles = files
-            self.state.appDetailSelectedIds = Set(files.filter { !$0.isProtected }.map(\.id))
-            self.state.appDetailLoading = false
-        }
+        startAppDetailScan(for: app)
     }
 
     func handleAppsDeleteAction() async {
@@ -78,73 +99,139 @@ extension AppController {
                 state.appDetailFiles.filter { state.appDetailSelectedIds.contains($0.id) && !$0.isProtected }
             )
             guard !selectedFiles.isEmpty else { state.setStatus("No files selected", isError: true); return }
+            let removingAppBundle = containsApplicationBundle(selectedFiles)
             let totalSize = selectedFiles.reduce(Int64(0)) { $0 + $1.size }
             let safeAppName = sanitizeDisplayName(app.appName)
-            let runningWarn = app.isRunning ? "⚠ RUNNING (\(safeAppName)) — " : ""
+            let runningWarn = (removingAppBundle && app.isRunning) ? "⚠ RUNNING (\(safeAppName)) — " : ""
             requestConfirm(message: "\(runningWarn)Move \(selectedFiles.count) file(s) (\(formatBytes(totalSize))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
                 await self.runBusy("Moving \(safeAppName) files to Trash...") {
                     let urls = selectedFiles.map(\.url)
-                    AppScanner.terminateRunningAppAndWait(bundlePath: app.path.path)
+                    let hasReceipts = urls.contains {
+                        let lower = $0.path.lowercased()
+                        return lower.hasPrefix("/private/var/db/receipts/") || lower.hasPrefix("/var/db/receipts/")
+                    }
+                    if removingAppBundle {
+                        AppScanner.terminateRunningAppAndWait(bundlePath: app.path.path)
+                    }
                     let preCmd = prepareLaunchServiceBootout(for: urls)
                     let res = TrashManager.shared.moveToTrash(
                         urls: urls,
                         bundleName: app.appName,
-                        preCommand: preCmd
+                        preCommand: preCmd,
+                        allowThirdPartyPkgReceipts: hasReceipts
                     )
                     self.redrawIfNeeded()
-                    if res.success {
-                        if ConfigStore.shared.current.brewCleanupOnAppUninstall, let cask = app.cask {
-                            await HomebrewService.cleanupCaskMetadata(caskName: cask)
+                    let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
+                    if !trashedKeys.isEmpty {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
+                        self.state.orphansLoaded = false
+                        self.state.servicesLoaded = false
+                        if hasReceipts { self.state.pkgsLoaded = false }
+                    }
+                    if removingAppBundle {
+                        let appBundleRemoved = res.success || trashedKeys.contains(app.path.standardizedFileURL.path.lowercased())
+                        if appBundleRemoved {
+                            if ConfigStore.shared.current.brewCleanupOnAppUninstall, let cask = app.cask {
+                                await HomebrewService.cleanupCaskMetadata(caskName: cask)
+                            }
+                            self.state.pkgsLoaded = false
+                            if app.cask != nil { self.state.brewLoaded = false }
+                            if res.success {
+                                self.state.setStatus("Moved \(res.trashedCount) file(s) of \(safeAppName) to Trash ✓")
+                            } else {
+                                self.state.setStatus("Moved \(res.trashedCount) file(s); failed: \(res.error ?? "Trash error")", isError: true)
+                            }
+                            self.exitDrillDown()
+                            await self.loadApps(force: true)
+                        } else {
+                            self.state.setStatus(res.error ?? "Trash failed", isError: true)
                         }
-                        self.state.setStatus("Moved \(res.trashedCount) file(s) of \(safeAppName) to Trash ✓")
-                        self.exitDrillDown()
-                        await self.loadApps(force: true)
                     } else {
-                        self.state.setStatus(res.error ?? "Trash failed", isError: true)
+                        if !trashedKeys.isEmpty {
+                            self.state.appDetailFiles.removeAll { trashedKeys.contains($0.url.standardizedFileURL.path.lowercased()) }
+                            self.state.appDetailSelectedIds = self.state.appDetailSelectedIds.filter { id in
+                                self.state.appDetailFiles.contains(where: { $0.id == id })
+                            }
+                            let count = self.state.appDetailFiles.count
+                            self.state.appDetailCursor = count == 0 ? 0 : min(self.state.appDetailCursor, count - 1)
+                        }
+                        if res.success {
+                            self.state.setStatus("Moved \(res.trashedCount) file(s) of \(safeAppName) to Trash ✓")
+                        } else if res.trashedCount > 0 {
+                            self.state.setStatus("Moved \(res.trashedCount)/\(selectedFiles.count) file(s); failed: \(res.error ?? "Trash error")", isError: true)
+                        } else {
+                            self.state.setStatus(res.error ?? "Trash failed", isError: true)
+                        }
                     }
                 }
             }
         } else {
             let targets = selectedOrFocusedApps()
             guard !targets.isEmpty else { return }
+            let appsSnapshot = state.apps
             await runBusy("Scanning related files for \(targets.count) app(s)...") {
-                var allFiles: [AppRelatedFile] = []
-                for app in targets {
-                    let fetcher = AppPathsFetcher(appInfo: app, allApps: self.state.apps)
-                    allFiles.append(contentsOf: await fetcher.findRelatedFiles())
-                }
+                let steamGames = await SystemInventoryCache.shared.steamGames()
+                let allFiles: [AppRelatedFile] = await Task.detached(priority: .userInitiated) {
+                    var collected: [AppRelatedFile] = []
+                    for app in targets {
+                        let fetcher = AppPathsFetcher(appInfo: app, allApps: appsSnapshot, steamGames: steamGames)
+                        collected.append(contentsOf: await fetcher.findRelatedFiles())
+                    }
+                    return collected
+                }.value
                 let safeFiles = deduplicateBatchRelatedFiles(allFiles.filter { !$0.isProtected })
                 guard !safeFiles.isEmpty else {
                     self.state.setStatus("No removable files found", isError: true)
                     return
                 }
                 let totalBytes = safeFiles.reduce(Int64(0)) { $0 + $1.size }
-                let appNames = targets.map { sanitizeDisplayName($0.appName) }.joined(separator: ", ")
+                let appLabel: String
+                if targets.count > 3 {
+                    appLabel = "\(targets.count) apps"
+                } else {
+                    let joined = targets.map { sanitizeDisplayName($0.appName) }.joined(separator: ", ")
+                    appLabel = joined.count > 36 ? String(joined.prefix(35)) + "…" : joined
+                }
                 let runningCount = targets.filter(\.isRunning).count
                 let runningWarn = runningCount > 0 ? "⚠ RUNNING (\(runningCount)) — " : ""
-                self.requestConfirm(message: "\(runningWarn)Move \(safeFiles.count) file(s) (\(formatBytes(totalBytes))) for \(appNames) to Trash? [y/n]") { [weak controller = self] in
+                self.requestConfirm(message: "\(runningWarn)Move \(safeFiles.count) file(s) (\(formatBytes(totalBytes))) for \(appLabel) to Trash? [y/n]") { [weak controller = self] in
                     guard let self = controller else { return }
                     await self.runBusy("Removing \(targets.count) app(s)...") {
                         for app in targets {
                             AppScanner.terminateRunningAppAndWait(bundlePath: app.path.path)
                         }
                         let urls = safeFiles.map(\.url)
+                        let hasReceipts = urls.contains {
+                            let lower = $0.path.lowercased()
+                            return lower.hasPrefix("/private/var/db/receipts/") || lower.hasPrefix("/var/db/receipts/")
+                        }
                         let preCmd = prepareLaunchServiceBootout(for: urls)
                         let res = TrashManager.shared.moveToTrash(
                             urls: urls,
                             bundleName: targets.count == 1 ? targets[0].appName : "Apps(\(targets.count))",
-                            preCommand: preCmd
+                            preCommand: preCmd,
+                            allowThirdPartyPkgReceipts: hasReceipts
                         )
                         self.redrawIfNeeded()
-                        if res.success {
+                        if res.success || res.trashedCount > 0 {
+                            let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
                             if ConfigStore.shared.current.brewCleanupOnAppUninstall {
-                                for app in targets {
+                                for app in targets where trashedKeys.contains(app.path.standardizedFileURL.path.lowercased()) {
                                     if let cask = app.cask { await HomebrewService.cleanupCaskMetadata(caskName: cask) }
                                 }
                             }
+                            await SystemInventoryCache.shared.invalidateUserInventory()
+                            self.state.orphansLoaded = false
+                            self.state.servicesLoaded = false
+                            self.state.pkgsLoaded = false
+                            if targets.contains(where: { $0.cask != nil }) { self.state.brewLoaded = false }
                             self.state.selectedAppIds.removeAll()
-                            self.state.setStatus("Moved \(res.trashedCount) file(s) to Trash ✓")
+                            if res.success {
+                                self.state.setStatus("Moved \(res.trashedCount) file(s) to Trash ✓")
+                            } else {
+                                self.state.setStatus("Moved \(res.trashedCount) file(s); failed: \(res.error ?? "Trash error")", isError: true)
+                            }
                             await self.loadApps(force: true)
                         } else {
                             self.state.setStatus(res.error ?? "Trash failed", isError: true)
@@ -166,20 +253,23 @@ extension AppController {
         return []
     }
 
-    func buildAppsRenderData(sensitivity: String) -> TabRenderData {
+    func buildAppsRenderData(sensitivity: String, visibleRange: Range<Int>) -> TabRenderData {
         if let app = state.activeAppDetail {
             let files = state.appDetailFiles
             let selSize = files.filter { state.appDetailSelectedIds.contains($0.id) }.reduce(Int64(0)) { $0 + $1.size }
             let safeAppName = sanitizeDisplayName(app.appName)
             let safeBundleId = sanitizeDisplayName(app.bundleIdentifier)
             let runningTag = app.isRunning ? " [RUNNING]" : ""
-            let rows = files.map { file in
-                ListRow(
+            let rows = sliceForViewport(files, range: visibleRange).map { file in
+                let protBadge = file.isSelfProtected ? "[🔒 self]" : "[🔒 sys]"
+                let dirPart = abbreviateHome(file.url.deletingLastPathComponent().path)
+                let sub = file.matchReason.map { "\(dirPart) · \($0)" } ?? dirPart
+                return ListRow(
                     id: file.id,
                     title: sanitizeDisplayName(file.url.lastPathComponent),
-                    subtitle: sanitizeDisplayName(abbreviateHome(file.url.deletingLastPathComponent().path)),
+                    subtitle: sanitizeDisplayName(sub),
                     rightText: formatBytes(file.size),
-                    badge: file.isProtected ? "[🔒 self]" : "[\(file.category.shortTag)]",
+                    badge: file.isProtected ? protBadge : "[\(file.category.shortTag)]",
                     badgeColor: file.isProtected ? Theme.yellow : (file.category == .application ? Theme.accentBright : Theme.cyan),
                     isSelected: state.appDetailSelectedIds.contains(file.id),
                     isProtected: file.isProtected
@@ -200,9 +290,10 @@ extension AppController {
                 ]
             )
         } else {
-            let list = state.filteredIndices.map { state.apps[$0] }
-            let totalSize = list.reduce(Int64(0)) { $0 + $1.bundleSize }
-            let rows = list.map { app in
+            let indices = state.filteredIndices
+            let totalSize = indices.reduce(Int64(0)) { $0 + state.apps[$1].bundleSize }
+            let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
+                let app = state.apps[idx]
                 var badgeParts: [String] = []
                 var badgeColor: ANSIColor = Theme.muted
                 if app.isRunning {
@@ -232,7 +323,7 @@ extension AppController {
                     isDrillable: true
                 )
             }
-            let countLabel = state.filterQuery.isEmpty ? "\(list.count) apps" : "\(list.count)/\(state.apps.count) apps"
+            let countLabel = state.filterQuery.isEmpty ? "\(indices.count) apps" : "\(indices.count)/\(state.apps.count) apps"
             return TabRenderData(
                 leftInfo: "\(countLabel) · Mode: \(sensitivity)",
                 rightInfo: "Total: \(formatBytes(totalSize))",

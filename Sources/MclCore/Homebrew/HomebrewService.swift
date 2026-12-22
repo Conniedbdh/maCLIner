@@ -110,16 +110,19 @@ public enum HomebrewService {
         return await ProcessRunner.run(executable: brew, arguments: args, environment: brewEnv)
     }
 
-    /// Loads all installed formulae and casks in a single fast `brew info --json=v2 --installed` call.
-    public static func loadInstalledPackages() async -> [BrewPackage] {
+    /// Loads all installed formulae and casks and surfaces any Homebrew CLI error message instead of silently returning empty.
+    public static func loadInstalledPackagesDetailed() async -> (packages: [BrewPackage], error: String?) {
         let res = await runBrew(["info", "--json=v2", "--installed"])
-        guard res.succeeded, let data = res.stdout.data(using: .utf8) else {
-            return []
+        guard res.succeeded else {
+            return ([], firstMeaningfulLine(res.combinedOutput) ?? "brew info failed (exit \(res.exitCode))")
+        }
+        guard let data = res.stdout.data(using: .utf8) else {
+            return ([], "Invalid UTF-8 output from brew info")
         }
 
-        return await Task.detached(priority: .userInitiated) {
+        let parsed: [BrewPackage]? = await Task.detached(priority: .userInitiated) {
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return []
+                return nil
             }
 
             var packages: [BrewPackage] = []
@@ -193,41 +196,102 @@ public enum HomebrewService {
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
         }.value
+
+        guard let parsed else {
+            return ([], "Failed to parse Homebrew package JSON")
+        }
+        return (parsed, nil)
     }
 
-    /// Searches remote/local Homebrew catalog via `brew search`.
+    /// Searches remote/local Homebrew catalog in a single `brew search -- <query>` call.
     public static func searchCatalog(query: String, installedNames: Set<String>) async -> [BrewPackage] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        async let formulaRes = runBrew(["search", "--formula", "--", trimmed])
-        async let caskRes = runBrew(["search", "--cask", "--", trimmed])
-        let (fRes, cRes) = await (formulaRes, caskRes)
+        let res = await runBrew(["search", "--", trimmed])
+        guard res.succeeded else { return [] }
+        return parseSearchCatalogOutput(res.stdout, installedNames: installedNames)
+    }
+
+    internal static func parseSearchCatalogOutput(
+        _ output: String,
+        installedNames: Set<String>,
+        knownCaskNames: Set<String>? = nil
+    ) -> [BrewPackage] {
+        let rawLines = output.components(separatedBy: .newlines)
+        let hasExplicitHeaders = rawLines.contains { line in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return t == "==> Formulae" || t == "==> Casks"
+        }
 
         var results: [BrewPackage] = []
-        if fRes.succeeded {
-            for line in fRes.stdout.components(separatedBy: .newlines) {
-                let name = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, !name.hasPrefix("==>") else { continue }
+        if hasExplicitHeaders {
+            var inCasks = false
+            for raw in rawLines {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                if trimmed == "==> Formulae" { inCasks = false; continue }
+                if trimmed == "==> Casks" { inCasks = true; continue }
+                if trimmed.hasPrefix("==>") { continue }
+                let name = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace).first.map(String.init) ?? trimmed
+                guard !name.isEmpty else { continue }
                 results.append(BrewPackage(
                     name: name,
-                    isCask: false,
-                    isInstalled: installedNames.contains("formula:\(name)")
+                    isCask: inCasks,
+                    isInstalled: installedNames.contains("\(inCasks ? "cask" : "formula"):\(name)")
                 ))
             }
+            return results
         }
-        if cRes.succeeded {
-            for line in cRes.stdout.components(separatedBy: .newlines) {
-                let name = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, !name.hasPrefix("==>") else { continue }
+
+        // Piped `brew search` splits Formulae and Casks into two blank-line-separated blocks
+        var blocks: [[String]] = []
+        var current: [String] = []
+        for raw in rawLines {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !current.isEmpty {
+                    blocks.append(current)
+                    current = []
+                }
+            } else if !trimmed.hasPrefix("==>") {
+                current.append(trimmed)
+            }
+        }
+        if !current.isEmpty { blocks.append(current) }
+
+        if blocks.count >= 2 {
+            for name in blocks[0] {
+                results.append(BrewPackage(name: name, isCask: false, isInstalled: installedNames.contains("formula:\(name)")))
+            }
+            for name in blocks[1] {
+                results.append(BrewPackage(name: name, isCask: true, isInstalled: installedNames.contains("cask:\(name)")))
+            }
+        } else if let onlyBlock = blocks.first {
+            // Single block when only formulae or only casks matched: classify via local Homebrew API cask_names.txt
+            let casks = knownCaskNames ?? loadLocalCaskNames()
+            for name in onlyBlock {
+                let isCask = casks.contains(name)
                 results.append(BrewPackage(
                     name: name,
-                    isCask: true,
-                    isInstalled: installedNames.contains("cask:\(name)")
+                    isCask: isCask,
+                    isInstalled: installedNames.contains("\(isCask ? "cask" : "formula"):\(name)")
                 ))
             }
         }
         return results
+    }
+
+    private static func loadLocalCaskNames() -> Set<String> {
+        let cacheRoot = ProcessInfo.processInfo.environment["HOMEBREW_CACHE"]
+            ?? "\(homePath)/Library/Caches/Homebrew"
+        let caskNamesPath = "\(cacheRoot)/api/cask_names.txt"
+        guard let text = try? String(contentsOfFile: caskNamesPath, encoding: .utf8) else { return [] }
+        var names = Set<String>()
+        for line in text.split(whereSeparator: \.isNewline) {
+            if !line.isEmpty { names.insert(String(line)) }
+        }
+        return names
     }
 
     /// Returns true only when non-interactive Homebrew failure output indicates an actual
@@ -364,7 +428,19 @@ public enum HomebrewService {
 
     // MARK: - Maintenance (No Auto-Update)
 
-    public static func loadMaintenanceStatus(installed: [BrewPackage]) async -> BrewMaintenanceStatus {
+    public struct BrewEnvironmentInfo: Sendable {
+        public let brewVersion: String
+        public let cacheSize: Int64
+        public let analyticsEnabled: Bool
+
+        public init(brewVersion: String, cacheSize: Int64, analyticsEnabled: Bool) {
+            self.brewVersion = brewVersion
+            self.cacheSize = cacheSize
+            self.analyticsEnabled = analyticsEnabled
+        }
+    }
+
+    public static func fetchMaintenanceEnvironment() async -> BrewEnvironmentInfo {
         async let verRes = runBrew(["--version"])
         async let cacheRes = runBrew(["--cache"])
         async let analyticsRes = runBrew(["analytics", "state"])
@@ -372,13 +448,26 @@ public enum HomebrewService {
         let (v, c, a) = await (verRes, cacheRes, analyticsRes)
         let versionLine = v.stdout.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown"
         let cachePath = c.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cacheSize = cachePath.isEmpty ? 0 : totalSizeOnDisk(for: URL(fileURLWithPath: cachePath))
+        let cacheSize: Int64 = await Task.detached(priority: .userInitiated) {
+            cachePath.isEmpty ? 0 : totalSizeOnDisk(for: URL(fileURLWithPath: cachePath))
+        }.value
         let analyticsOn = a.stdout.lowercased().contains("enabled")
 
-        return BrewMaintenanceStatus(
+        return BrewEnvironmentInfo(
             brewVersion: versionLine,
             cacheSize: cacheSize,
-            analyticsEnabled: analyticsOn,
+            analyticsEnabled: analyticsOn
+        )
+    }
+
+    public static func makeMaintenanceStatus(
+        env: BrewEnvironmentInfo,
+        installed: [BrewPackage]
+    ) -> BrewMaintenanceStatus {
+        BrewMaintenanceStatus(
+            brewVersion: env.brewVersion,
+            cacheSize: env.cacheSize,
+            analyticsEnabled: env.analyticsEnabled,
             outdatedCount: installed.filter(\.isOutdated).count,
             installedFormulaCount: installed.filter { !$0.isCask }.count,
             installedCaskCount: installed.filter(\.isCask).count

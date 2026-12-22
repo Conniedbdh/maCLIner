@@ -97,6 +97,13 @@ struct PendingConfirmation {
     let onConfirm: @MainActor () async -> Void
 }
 
+struct PKGBomEntry: Identifiable, Hashable, Sendable {
+    var id: String { path }
+    let path: String
+    let isProtected: Bool
+    let isSelfProtected: Bool
+}
+
 @MainActor
 final class AppStateModel {
     var activeTab: MclTab = .apps
@@ -146,7 +153,10 @@ final class AppStateModel {
     var brewCatalogResults: [BrewPackage] = []
     var brewCatalogQuery: String = ""
     var brewTaps: [BrewTap] = []
+    var brewMaintenanceEnv: HomebrewService.BrewEnvironmentInfo? = nil
     var brewMaintenance: BrewMaintenanceStatus = .empty
+    var brewMaintenanceLoaded: Bool = false
+    var brewMaintenanceLoading: Bool = false
     var brewLoaded: Bool = false
     var brewLoading: Bool = false
     var selectedBrewIds: Set<String> = []
@@ -163,9 +173,25 @@ final class AppStateModel {
     var devPaths: [DevPathItem] = []
     var devWorkspaces: [OrphanedWorkspaceItem] = []
     var devPipPackages: [PipPackageItem] = []
-    var devLoaded: Bool = false
+    var devCachesLoaded: Bool = false
+    var devWorkspacesLoaded: Bool = false
+    var devPipLoaded: Bool = false
     var devLoading: Bool = false
     var selectedDevIds: Set<String> = []
+
+    var isCurrentDevSubModeLoaded: Bool {
+        switch devMode {
+        case .caches: return devCachesLoaded
+        case .workspaces: return devWorkspacesLoaded
+        case .pip: return devPipLoaded
+        }
+    }
+
+    func resetDevLoaded() {
+        devCachesLoaded = false
+        devWorkspacesLoaded = false
+        devPipLoaded = false
+    }
 
     // MARK: - Tab 5: Plugins
     var plugins: [PluginItem] = []
@@ -179,7 +205,7 @@ final class AppStateModel {
     var pkgsLoading: Bool = false
     var selectedPkgIds: Set<String> = []
     var activePkgDetail: PKGInfo? = nil
-    var pkgBomFiles: [String] = []
+    var pkgBomFiles: [PKGBomEntry] = []
     var pkgBomLoading: Bool = false
     var pkgBomSelectedPaths: Set<String> = []
     var pkgBomCursor: Int = 0
@@ -227,10 +253,8 @@ final class AppStateModel {
             return brewInstalled && brewSubTab == .installed && activeBrewDetail == nil
         case .pkgs:
             return activePkgDetail == nil
-        case .orphaned:
+        case .orphaned, .dev, .plugins, .services:
             return true
-        default:
-            return false
         }
     }
 
@@ -253,6 +277,29 @@ final class AppStateModel {
             return filterRowIndices(in: orphans, query: filterQuery) { item in
                 [item.name, item.url.path]
             }
+        case .dev:
+            switch devMode {
+            case .caches:
+                return filterRowIndices(in: devPaths, query: filterQuery) { item in
+                    [item.environmentName, item.path, item.badgeLabel ?? ""]
+                }
+            case .workspaces:
+                return filterRowIndices(in: devWorkspaces, query: filterQuery) { ws in
+                    [ws.ideName, ws.missingFolderPath, ws.name]
+                }
+            case .pip:
+                return filterRowIndices(in: devPipPackages, query: filterQuery) { pkg in
+                    [pkg.name, pkg.version, pkg.location]
+                }
+            }
+        case .plugins:
+            return filterRowIndices(in: plugins, query: filterQuery) { item in
+                [item.name, item.category, item.path]
+            }
+        case .services:
+            return filterRowIndices(in: services, query: filterQuery) { svc in
+                [svc.label, svc.path, svc.type.rawValue, svc.statusSummary]
+            }
         default:
             return []
         }
@@ -262,6 +309,25 @@ final class AppStateModel {
         let indices = filteredIndices
         guard indices.indices.contains(row) else { return nil }
         return indices[row]
+    }
+
+    var isCurrentTabLoading: Bool {
+        switch activeTab {
+        case .apps:
+            return activeAppDetail != nil ? appDetailLoading : appsLoading
+        case .homebrew:
+            return brewLoading || (brewSubTab == .maintenance && brewMaintenanceLoading)
+        case .orphaned:
+            return orphansLoading
+        case .dev:
+            return devLoading
+        case .plugins:
+            return pluginsLoading
+        case .pkgs:
+            return activePkgDetail != nil ? pkgBomLoading : pkgsLoading
+        case .services:
+            return servicesLoading
+        }
     }
 
     func resetFilter() {

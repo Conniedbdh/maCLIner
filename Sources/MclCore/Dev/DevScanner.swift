@@ -80,145 +80,176 @@ public enum DevScanner {
         let items: [TemplateItem]
     }
 
-    private static let templates: [TemplateEnv] = [
-        TemplateEnv(name: "Android Studio", items: [
-            TemplateItem("~/Library/Caches/Google/AndroidStudio*/", category: .cache),
-            TemplateItem("~/Library/Logs/AndroidStudio/", category: .cache),
-            TemplateItem("~/Library/Application Support/Google/AndroidStudio*/", category: .userData, badge: "Settings & Plugins"),
-            TemplateItem("~/.android/", category: .userData, badge: "SDK & AVDs")
-        ]),
-        TemplateEnv(name: "Cargo", items: [
-            TemplateItem("~/.cargo/git/", category: .cache),
-            TemplateItem("~/.cargo/registry/", category: .cache)
-        ]),
-        TemplateEnv(name: "Carthage", items: [
-            TemplateItem("~/Carthage/", category: .cache),
-            TemplateItem("~/Library/Caches/org.carthage.CarthageKit/", category: .cache)
-        ]),
-        TemplateEnv(name: "CocoaPods", items: [
-            TemplateItem("~/Library/Caches/CocoaPods/", category: .cache),
-            TemplateItem("~/.cocoapods/repos/", category: .cache)
-        ]),
-        TemplateEnv(name: "Composer", items: [
-            TemplateItem("~/.composer/cache/", category: .cache)
-        ]),
-        TemplateEnv(name: "Conda", items: [
-            TemplateItem("~/.conda/", category: .userData, badge: "Envs & Config"),
-            TemplateItem("~/anaconda3/", category: .userData, badge: "Installation"),
-            TemplateItem("~/miniconda3/", category: .userData, badge: "Installation")
-        ]),
-        TemplateEnv(name: "Cursor", items: [
-            TemplateItem("~/Library/Application Support/Cursor/Cache", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/GPUCache", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/CachedConfigurations", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/CachedData", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/CachedExtensionVSIXs", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/CachedExtensions", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/CachedProfilesData", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/Code Cache", category: .cache),
-            TemplateItem("~/Library/Application Support/Cursor/User", category: .userData, badge: "Settings"),
-            TemplateItem("~/.cursor/extensions/", category: .userData, badge: "Plugins")
-        ]),
-        TemplateEnv(name: "Deno", items: [
-            TemplateItem("~/Library/Caches/deno", category: .cache)
-        ]),
-        TemplateEnv(name: "Go Modules", items: [
-            TemplateItem("~/go/pkg/mod/", category: .cache),
-            TemplateItem("~/go/bin/", category: .userData, badge: "Binaries")
-        ]),
-        TemplateEnv(name: "Gradle", items: [
-            TemplateItem("~/.gradle/caches/", category: .cache),
-            TemplateItem("~/.gradle/wrapper/", category: .cache)
-        ]),
-        TemplateEnv(name: "Haskell Stack", items: [
-            TemplateItem("~/.stack/snapshots/", category: .cache),
-            TemplateItem("~/.stack/global-project/", category: .userData, badge: "Settings")
-        ]),
-        TemplateEnv(name: "IntelliJ IDEA", items: [
-            TemplateItem("~/Library/Caches/JetBrains/", category: .cache),
-            TemplateItem("~/Library/Logs/JetBrains/", category: .cache),
-            TemplateItem("~/Library/Application Support/JetBrains/", category: .userData, badge: "Settings & Plugins")
-        ]),
-        TemplateEnv(name: "Maven", items: [
-            TemplateItem("~/.m2/repository/", category: .cache)
-        ]),
-        TemplateEnv(name: "Nix", items: [
-            TemplateItem("~/.cache/nix/", category: .cache)
-        ]),
-        TemplateEnv(name: "Npm", items: [
-            TemplateItem("~/.npm/", category: .cache),
-            TemplateItem("~/Library/pnpm/store", category: .cache),
-            TemplateItem("~/.bun/install/cache", category: .cache),
-            TemplateItem("/usr/local/lib/node_modules/", category: .userData, badge: "Packages"),
-            TemplateItem("~/.nvm/versions/node/*/", category: .userData, badge: "Node Runtimes")
-        ]),
-        TemplateEnv(name: "Pip", items: [
-            TemplateItem("~/Library/Caches/pip/", category: .cache)
-        ]),
-        TemplateEnv(name: "Poetry", items: [
-            TemplateItem("~/Library/Caches/pypoetry/", category: .cache),
-            TemplateItem("~/Library/Application Support/pypoetry/", category: .userData, badge: "Config & Data")
-        ]),
-        TemplateEnv(name: "Pub", items: [
-            TemplateItem("~/.pub-cache/", category: .cache),
-            TemplateItem("~/Library/Caches/flutter_engine/", category: .cache)
-        ]),
-        TemplateEnv(name: "Pyenv", items: [
-            TemplateItem("~/.pyenv/cache/", category: .cache)
-        ]),
-        TemplateEnv(name: "Ruby Gems", items: [
-            TemplateItem("~/.gem/ruby/*/", category: .userData, badge: "Gems")
-        ]),
-        TemplateEnv(name: "Swift", items: [
-            TemplateItem("~/Library/Caches/org.swift.swiftpm/", category: .cache),
-            TemplateItem("~/.swiftpm/", category: .userData, badge: "Config & Cache")
-        ]),
-        TemplateEnv(name: "Uv", items: [
-            TemplateItem("~/.cache/uv/", category: .cache),
-            TemplateItem("~/.config/uv/", category: .userData, badge: "Settings"),
-            TemplateItem("~/.local/share/uv/", category: .userData, badge: "Runtimes & Tools")
-        ]),
-        TemplateEnv(name: "VS Code", items: [
-            TemplateItem("~/Library/Application Support/Code/Cache", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/GPUCache", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/CachedConfigurations", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/CachedData", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/CachedExtensionVSIXs", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/CachedExtensions", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/CachedProfilesData", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/Code Cache", category: .cache),
-            TemplateItem("~/Library/Application Support/Code/User", category: .userData, badge: "Settings"),
-            TemplateItem("~/.vscode/extensions/", category: .userData, badge: "Plugins"),
-            TemplateItem("~/.vscode/cli/", category: .userData, badge: "CLI Data")
-        ]),
-        TemplateEnv(name: "Xcode", items: [
-            TemplateItem("~/Library/Caches/com.apple.dt.xcodebuild/", category: .cache),
-            TemplateItem("~/Library/Caches/com.apple.dt.Xcode.sourcecontrol.Git/", category: .cache),
-            TemplateItem("~/Library/Developer/DeveloperDiskImages/", category: .cache),
-            TemplateItem("~/Library/Developer/Xcode/DerivedData/", category: .cache),
-            TemplateItem("~/Library/Developer/Xcode/DocumentationCache/", category: .cache),
-            TemplateItem("~/Library/Developer/Xcode/iOS DeviceSupport/", category: .cache),
-            TemplateItem("~/Library/Developer/Xcode/tvOS DeviceSupport/", category: .cache),
-            TemplateItem("~/Library/Developer/Xcode/watchOS DeviceSupport/", category: .cache),
-            TemplateItem("~/Library/Developer/Xcode/macOS DeviceSupport/", category: .cache),
-            TemplateItem("~/Library/Developer/CoreSimulator/Devices/", category: .userData, badge: "Simulators"),
-            TemplateItem("~/Library/Developer/Xcode/UserData/", category: .userData, badge: "Settings")
-        ]),
-        TemplateEnv(name: "Yarn", items: [
-            TemplateItem("~/.cache/yarn/", category: .cache),
-            TemplateItem("~/.yarn-cache/", category: .cache),
-            TemplateItem("~/.yarn/global/", category: .userData, badge: "Packages")
-        ]),
-        TemplateEnv(name: "Zed", items: [
-            TemplateItem("~/Library/Caches/Zed/", category: .cache),
-            TemplateItem("~/Library/Application Support/Zed/node/cache/", category: .cache),
-            TemplateItem("~/Library/Application Support/Zed/extensions/", category: .userData, badge: "Plugins"),
-            TemplateItem("~/.config/zed/", category: .userData, badge: "Settings")
-        ])
-    ]
+    private static func envDir(_ key: String, in env: [String: String]) -> String? {
+        guard let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let expanded = expandTilde(raw)
+        return expanded.hasSuffix("/") && expanded.count > 1 ? String(expanded.dropLast()) : expanded
+    }
+
+    internal static func resolvedTemplates(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [(name: String, items: [(path: String, category: DevPathCategory, badge: String?)])] {
+        let xdgCache = envDir("XDG_CACHE_HOME", in: environment) ?? "~/.cache"
+        let cargoHome = envDir("CARGO_HOME", in: environment) ?? "~/.cargo"
+        let goPath = envDir("GOPATH", in: environment) ?? "~/go"
+        let goModCache = envDir("GOMODCACHE", in: environment) ?? "\(goPath)/pkg/mod"
+        let gradleHome = envDir("GRADLE_USER_HOME", in: environment) ?? "~/.gradle"
+        let npmCache = envDir("NPM_CONFIG_CACHE", in: environment) ?? "~/.npm"
+        let pnpmStore = envDir("PNPM_HOME", in: environment).map { "\($0)/store" } ?? "~/Library/pnpm/store"
+        let pipCache = envDir("PIP_CACHE_DIR", in: environment) ?? "~/Library/Caches/pip"
+        let pubCache = envDir("PUB_CACHE", in: environment) ?? "~/.pub-cache"
+        let uvCache = envDir("UV_CACHE_DIR", in: environment) ?? "\(xdgCache)/uv"
+
+        let envs: [TemplateEnv] = [
+            TemplateEnv(name: "Android Studio", items: [
+                TemplateItem("~/Library/Caches/Google/AndroidStudio*/", category: .cache),
+                TemplateItem("~/Library/Logs/AndroidStudio/", category: .cache),
+                TemplateItem("~/Library/Application Support/Google/AndroidStudio*/", category: .userData, badge: "Settings & Plugins"),
+                TemplateItem("~/.android/", category: .userData, badge: "SDK & AVDs")
+            ]),
+            TemplateEnv(name: "Cargo", items: [
+                TemplateItem("\(cargoHome)/git/", category: .cache),
+                TemplateItem("\(cargoHome)/registry/", category: .cache)
+            ]),
+            TemplateEnv(name: "Carthage", items: [
+                TemplateItem("~/Carthage/", category: .cache),
+                TemplateItem("~/Library/Caches/org.carthage.CarthageKit/", category: .cache)
+            ]),
+            TemplateEnv(name: "CocoaPods", items: [
+                TemplateItem("~/Library/Caches/CocoaPods/", category: .cache),
+                TemplateItem("~/.cocoapods/repos/", category: .cache)
+            ]),
+            TemplateEnv(name: "Composer", items: [
+                TemplateItem("~/.composer/cache/", category: .cache)
+            ]),
+            TemplateEnv(name: "Conda", items: [
+                TemplateItem("~/.conda/", category: .userData, badge: "Envs & Config"),
+                TemplateItem("~/anaconda3/", category: .userData, badge: "Installation"),
+                TemplateItem("~/miniconda3/", category: .userData, badge: "Installation")
+            ]),
+            TemplateEnv(name: "Cursor", items: [
+                TemplateItem("~/Library/Application Support/Cursor/Cache", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/GPUCache", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/CachedConfigurations", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/CachedData", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/CachedExtensionVSIXs", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/CachedExtensions", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/CachedProfilesData", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/Code Cache", category: .cache),
+                TemplateItem("~/Library/Application Support/Cursor/User", category: .userData, badge: "Settings"),
+                TemplateItem("~/.cursor/extensions/", category: .userData, badge: "Plugins")
+            ]),
+            TemplateEnv(name: "Deno", items: [
+                TemplateItem("~/Library/Caches/deno", category: .cache)
+            ]),
+            TemplateEnv(name: "Go Modules", items: [
+                TemplateItem("\(goModCache)/", category: .cache),
+                TemplateItem("\(goPath)/bin/", category: .userData, badge: "Binaries")
+            ]),
+            TemplateEnv(name: "Gradle", items: [
+                TemplateItem("\(gradleHome)/caches/", category: .cache),
+                TemplateItem("\(gradleHome)/wrapper/", category: .cache)
+            ]),
+            TemplateEnv(name: "Haskell Stack", items: [
+                TemplateItem("~/.stack/snapshots/", category: .cache),
+                TemplateItem("~/.stack/global-project/", category: .userData, badge: "Settings")
+            ]),
+            TemplateEnv(name: "JetBrains", items: [
+                TemplateItem("~/Library/Caches/JetBrains/*/", category: .cache),
+                TemplateItem("~/Library/Logs/JetBrains/*/", category: .cache),
+                TemplateItem("~/Library/Application Support/JetBrains/*/", category: .userData, badge: "Settings & Plugins")
+            ]),
+            TemplateEnv(name: "Maven", items: [
+                TemplateItem("~/.m2/repository/", category: .cache)
+            ]),
+            TemplateEnv(name: "Nix", items: [
+                TemplateItem("\(xdgCache)/nix/", category: .cache)
+            ]),
+            TemplateEnv(name: "Npm", items: [
+                TemplateItem("\(npmCache)/", category: .cache),
+                TemplateItem(pnpmStore, category: .cache),
+                TemplateItem("~/.bun/install/cache", category: .cache),
+                TemplateItem("/opt/homebrew/lib/node_modules/", category: .userData, badge: "Packages"),
+                TemplateItem("/usr/local/lib/node_modules/", category: .userData, badge: "Packages"),
+                TemplateItem("~/.nvm/versions/node/*/", category: .userData, badge: "Node Runtimes")
+            ]),
+            TemplateEnv(name: "Pip", items: [
+                TemplateItem("\(pipCache)/", category: .cache)
+            ]),
+            TemplateEnv(name: "Poetry", items: [
+                TemplateItem("~/Library/Caches/pypoetry/", category: .cache),
+                TemplateItem("~/Library/Application Support/pypoetry/", category: .userData, badge: "Config & Data")
+            ]),
+            TemplateEnv(name: "Pub", items: [
+                TemplateItem("\(pubCache)/", category: .cache),
+                TemplateItem("~/Library/Caches/flutter_engine/", category: .cache)
+            ]),
+            TemplateEnv(name: "Pyenv", items: [
+                TemplateItem("~/.pyenv/cache/", category: .cache)
+            ]),
+            TemplateEnv(name: "Ruby Gems", items: [
+                TemplateItem("~/.gem/ruby/*/", category: .userData, badge: "Gems")
+            ]),
+            TemplateEnv(name: "Swift", items: [
+                TemplateItem("~/Library/Caches/org.swift.swiftpm/", category: .cache),
+                TemplateItem("~/.swiftpm/", category: .userData, badge: "Config & Cache")
+            ]),
+            TemplateEnv(name: "Uv", items: [
+                TemplateItem("\(uvCache)/", category: .cache),
+                TemplateItem("~/.config/uv/", category: .userData, badge: "Settings"),
+                TemplateItem("~/.local/share/uv/", category: .userData, badge: "Runtimes & Tools")
+            ]),
+            TemplateEnv(name: "VS Code", items: [
+                TemplateItem("~/Library/Application Support/Code/Cache", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/GPUCache", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/CachedConfigurations", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/CachedData", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/CachedExtensionVSIXs", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/CachedExtensions", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/CachedProfilesData", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/Code Cache", category: .cache),
+                TemplateItem("~/Library/Application Support/Code/User", category: .userData, badge: "Settings"),
+                TemplateItem("~/.vscode/extensions/", category: .userData, badge: "Plugins"),
+                TemplateItem("~/.vscode/cli/", category: .userData, badge: "CLI Data")
+            ]),
+            TemplateEnv(name: "Xcode", items: [
+                TemplateItem("~/Library/Caches/com.apple.dt.xcodebuild/", category: .cache),
+                TemplateItem("~/Library/Caches/com.apple.dt.Xcode.sourcecontrol.Git/", category: .cache),
+                TemplateItem("~/Library/Developer/DeveloperDiskImages/", category: .cache),
+                TemplateItem("~/Library/Developer/Xcode/DerivedData/", category: .cache),
+                TemplateItem("~/Library/Developer/Xcode/DocumentationCache/", category: .cache),
+                TemplateItem("~/Library/Developer/Xcode/iOS DeviceSupport/", category: .cache),
+                TemplateItem("~/Library/Developer/Xcode/tvOS DeviceSupport/", category: .cache),
+                TemplateItem("~/Library/Developer/Xcode/watchOS DeviceSupport/", category: .cache),
+                TemplateItem("~/Library/Developer/Xcode/macOS DeviceSupport/", category: .cache),
+                TemplateItem("~/Library/Developer/CoreSimulator/Devices/", category: .userData, badge: "Simulators"),
+                TemplateItem("~/Library/Developer/Xcode/UserData/", category: .userData, badge: "Settings")
+            ]),
+            TemplateEnv(name: "Yarn", items: [
+                TemplateItem("\(xdgCache)/yarn/", category: .cache),
+                TemplateItem("~/.yarn-cache/", category: .cache),
+                TemplateItem("~/.yarn/global/", category: .userData, badge: "Packages")
+            ]),
+            TemplateEnv(name: "Zed", items: [
+                TemplateItem("~/Library/Caches/Zed/", category: .cache),
+                TemplateItem("~/Library/Application Support/Zed/node/cache/", category: .cache),
+                TemplateItem("~/Library/Application Support/Zed/extensions/", category: .userData, badge: "Plugins"),
+                TemplateItem("~/.config/zed/", category: .userData, badge: "Settings")
+            ])
+        ]
+
+        return envs.map { env in
+            (name: env.name, items: env.items.map { ($0.path, $0.category, $0.badge) })
+        }
+    }
 
     /// Scans existing dev environment paths, respects `searchSensitivity` (Strict hides userData), and computes real disk sizes.
-    public static func scanEnvironmentPaths(sensitivity: SearchSensitivityLevel? = nil) async -> [DevPathItem] {
+    public static func scanEnvironmentPaths(
+        sensitivity: SearchSensitivityLevel? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> [DevPathItem] {
         let effective = sensitivity ?? ConfigStore.shared.current.searchSensitivity
         let includeUserData = effective != .strict
 
@@ -234,7 +265,7 @@ public enum DevScanner {
             var seen = Set<String>()
             var resolved: [ResolvedCandidate] = []
 
-            for env in templates.sorted(by: { $0.name < $1.name }) {
+            for env in resolvedTemplates(environment: environment).sorted(by: { $0.name < $1.name }) {
                 for tpl in env.items {
                     if !includeUserData && tpl.category == .userData { continue }
                     for resolvedPath in resolveWildcard(tpl.path, fm: fm) {
@@ -283,7 +314,7 @@ public enum DevScanner {
     private static func resolveWildcard(_ rawPath: String, fm: FileManager) -> [String] {
         let expanded = expandTilde(rawPath)
         guard rawPath.contains("*") else {
-            return fm.fileExists(atPath: expanded) ? [expanded] : []
+            return (fm.fileExists(atPath: expanded) && !isSymlinkAtPath(expanded)) ? [expanded] : []
         }
 
         let trimmed = expanded.hasSuffix("/") ? String(expanded.dropLast()) : expanded
@@ -295,8 +326,9 @@ public enum DevScanner {
             guard let contents = try? fm.contentsOfDirectory(atPath: base) else { return [] }
             return contents.filter { $0 != ".DS_Store" }.sorted().compactMap { entry in
                 let entryPath = (base as NSString).appendingPathComponent(entry)
+                guard !isSymlinkAtPath(entryPath) else { return nil }
                 let full = remainder.isEmpty ? entryPath : (entryPath as NSString).appendingPathComponent(remainder)
-                return fm.fileExists(atPath: full) ? full : nil
+                return (fm.fileExists(atPath: full) && !isSymlinkAtPath(full)) ? full : nil
             }
         } else {
             let base = (trimmed as NSString).deletingLastPathComponent
@@ -304,7 +336,7 @@ public enum DevScanner {
             guard let contents = try? fm.contentsOfDirectory(atPath: base) else { return [] }
             return contents.filter { $0 != ".DS_Store" && $0.hasPrefix(prefix) }.sorted().compactMap { entry in
                 let full = (base as NSString).appendingPathComponent(entry)
-                return fm.fileExists(atPath: full) ? full : nil
+                return (fm.fileExists(atPath: full) && !isSymlinkAtPath(full)) ? full : nil
             }
         }
     }
@@ -332,8 +364,22 @@ public enum DevScanner {
         isOnUnmountedExternalVolume(path) || isCloudStoragePath(path)
     }
 
-    /// Scans VS Code & Cursor workspaceStorage for orphaned entries whose target project directory no longer exists.
-    public static func scanOrphanedWorkspaces() async -> [OrphanedWorkspaceItem] {
+    internal static var workspaceStorageTargets: [(ide: String, path: String)] {
+        [
+            ("VS Code", "\(homePath)/Library/Application Support/Code/User/workspaceStorage"),
+            ("VS Code Insiders", "\(homePath)/Library/Application Support/Code - Insiders/User/workspaceStorage"),
+            ("VSCodium", "\(homePath)/Library/Application Support/VSCodium/User/workspaceStorage"),
+            ("Cursor", "\(homePath)/Library/Application Support/Cursor/User/workspaceStorage"),
+            ("Windsurf", "\(homePath)/Library/Application Support/Windsurf/User/workspaceStorage"),
+            ("Positron", "\(homePath)/Library/Application Support/Positron/User/workspaceStorage"),
+            ("Antigravity", "\(homePath)/Library/Application Support/Antigravity/User/workspaceStorage")
+        ]
+    }
+
+    /// Scans VS Code-family IDE `workspaceStorage` folders for orphaned entries whose target project directory no longer exists.
+    public static func scanOrphanedWorkspaces(
+        targets: [(ide: String, path: String)]? = nil
+    ) async -> [OrphanedWorkspaceItem] {
         struct RawWorkspace: Sendable {
             let ide: String
             let dir: String
@@ -341,15 +387,12 @@ public enum DevScanner {
             let missingPath: String
         }
 
+        let resolvedTargets = targets ?? workspaceStorageTargets
+
         let candidates: [RawWorkspace] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            let targets: [(String, String)] = [
-                ("VS Code", "\(homePath)/Library/Application Support/Code/User/workspaceStorage"),
-                ("Cursor", "\(homePath)/Library/Application Support/Cursor/User/workspaceStorage")
-            ]
-
             var found: [RawWorkspace] = []
-            for (ide, storageRoot) in targets {
+            for (ide, storageRoot) in resolvedTargets {
                 guard let dirs = try? fm.contentsOfDirectory(atPath: storageRoot) else { continue }
                 for dir in dirs where !dir.hasPrefix(".") {
                     let wsPath = "\(storageRoot)/\(dir)"
@@ -541,19 +584,62 @@ public enum DevScanner {
         return lines.first ?? "pip uninstall failed"
     }
 
-    private static func resolvePipExecutable() -> (executable: String, baseArgs: [String])? {
-        let env = ProcessRunner.augmentedEnvironment
-        let pathDirs = (env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin")
-            .split(separator: ":")
-            .map(String.init)
+    /// Resolves `pip3`/`python3 -m pip` respecting active virtual environments (`VIRTUAL_ENV`, `CONDA_PREFIX`),
+    /// user-configured toolchains (`pyenv`, `mise`, `uv`, `conda`, framework Python in caller `PATH`), and Homebrew
+    /// BEFORE falling back to Apple's read-only `/usr/bin/pip3` shim (which is only used if CLT/Xcode is installed).
+    internal static func resolvePipExecutable(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (executable: String, baseArgs: [String])? {
         let fm = FileManager.default
-        for dir in pathDirs {
+        var orderedDirs: [String] = []
+        var seenDirs = Set<String>()
+
+        func appendDir(_ dir: String?) {
+            guard let raw = dir, !raw.isEmpty, raw.hasPrefix("/") else { return }
+            let clean = normalizeAbsolutePath(raw) ?? raw
+            if seenDirs.insert(clean).inserted {
+                orderedDirs.append(clean)
+            }
+        }
+
+        // 1. Active virtualenv / conda environment first
+        if let venv = environment["VIRTUAL_ENV"], !venv.isEmpty {
+            appendDir((venv as NSString).appendingPathComponent("bin"))
+        }
+        if let conda = environment["CONDA_PREFIX"], !conda.isEmpty {
+            appendDir((conda as NSString).appendingPathComponent("bin"))
+        }
+
+        // 2. Caller's non-system PATH entries (pyenv/conda/mise/asdf/uv/framework Python)
+        let systemDirs: Set<String> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        if let rawPath = environment["PATH"] {
+            for entry in rawPath.split(separator: ":").map(String.init) {
+                let norm = normalizeAbsolutePath(entry) ?? entry
+                if !systemDirs.contains(norm) {
+                    appendDir(norm)
+                }
+            }
+        }
+
+        // 3. Homebrew prefixes (Apple Silicon priority before /usr/local/bin)
+        appendDir("/opt/homebrew/bin")
+        appendDir("/usr/local/bin")
+
+        // 4. Only include /usr/bin as last resort if Xcode or Command Line Tools is actually installed
+        // (avoids triggering macOS GUI "Install Command Line Developer Tools" popup on clean Macs)
+        let hasCLT = fm.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
+            || fm.fileExists(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/python3")
+        if hasCLT {
+            appendDir("/usr/bin")
+        }
+
+        for dir in orderedDirs {
             let pip3 = (dir as NSString).appendingPathComponent("pip3")
             if fm.isExecutableFile(atPath: pip3) {
                 return (pip3, [])
             }
         }
-        for dir in pathDirs {
+        for dir in orderedDirs {
             let py3 = (dir as NSString).appendingPathComponent("python3")
             if fm.isExecutableFile(atPath: py3) {
                 return (py3, ["-m", "pip"])

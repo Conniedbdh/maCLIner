@@ -15,7 +15,55 @@ enum SelfUpdater {
         }
     }
 
+    private final class StrictGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let url = request.url, SelfUpdater.isAllowedGitHubDownloadURL(url) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    static func isAllowedGitHubDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        return host == "github.com"
+            || host == "api.github.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+            || host.hasSuffix(".githubusercontent.com")
+    }
+
     static func runUpdate() async -> Int32 {
+        if let brewFormula = SelfProtection.shared.detectedBrewFormula {
+            print("macCLIner is installed via Homebrew (\(brewFormula)).")
+            guard let brewPath = HomebrewService.brewExecutablePath else {
+                print("Run 'brew upgrade \(brewFormula)' to update safely via Homebrew.")
+                return 0
+            }
+            print("Delegating update to 'brew upgrade \(brewFormula)'...")
+            let res = await ProcessRunner.run(
+                executable: brewPath,
+                arguments: ["upgrade", "--", brewFormula],
+                environment: ProcessRunner.augmentedEnvironment
+            )
+            if !res.stdout.isEmpty { print(res.stdout) }
+            if !res.succeeded {
+                if !res.stderr.isEmpty { fputs("\(res.stderr)\n", stderr) }
+                return res.exitCode == 0 ? 1 : res.exitCode
+            }
+            return 0
+        }
+
         print("Checking for updates from github.com/\(MclMeta.githubRepo)...")
 
         guard let apiURL = URL(string: "https://api.github.com/repos/\(MclMeta.githubRepo)/releases/latest") else {
@@ -23,13 +71,16 @@ enum SelfUpdater {
             return 1
         }
 
+        let session = URLSession(configuration: .ephemeral, delegate: StrictGitHubRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
         var request = URLRequest(url: apiURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 15
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 if http.statusCode == 404 {
                     print("No releases published yet at github.com/\(MclMeta.githubRepo).")
@@ -70,8 +121,8 @@ enum SelfUpdater {
                 return 1
             }
 
-            guard downloadURL.scheme?.lowercased() == "https", shaURL.scheme?.lowercased() == "https" else {
-                fputs("Error: Refusing non-HTTPS release asset URL. Aborting update.\n", stderr)
+            guard isAllowedGitHubDownloadURL(downloadURL), isAllowedGitHubDownloadURL(shaURL) else {
+                fputs("Error: Refusing untrusted release asset URL. Aborting update.\n", stderr)
                 return 1
             }
 
@@ -79,7 +130,7 @@ enum SelfUpdater {
             var binRequest = URLRequest(url: downloadURL)
             binRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
             binRequest.timeoutInterval = 60
-            let (binData, binResp) = try await URLSession.shared.data(for: binRequest)
+            let (binData, binResp) = try await session.data(for: binRequest)
             guard let binHTTP = binResp as? HTTPURLResponse, binHTTP.statusCode == 200 else {
                 let code = (binResp as? HTTPURLResponse)?.statusCode ?? -1
                 fputs("Error: Download failed with HTTP \(code).\n", stderr)
@@ -90,7 +141,7 @@ enum SelfUpdater {
             var shaRequest = URLRequest(url: shaURL)
             shaRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
             shaRequest.timeoutInterval = 15
-            let (shaData, shaResp) = try await URLSession.shared.data(for: shaRequest)
+            let (shaData, shaResp) = try await session.data(for: shaRequest)
             guard let shaHTTP = shaResp as? HTTPURLResponse, shaHTTP.statusCode == 200 else {
                 let code = (shaResp as? HTTPURLResponse)?.statusCode ?? -1
                 fputs("Error: Failed to download SHA-256 checksum asset (HTTP \(code)). Aborting update.\n", stderr)
@@ -112,34 +163,34 @@ enum SelfUpdater {
             }
             print("SHA-256 checksum verified ✓")
 
-            let tmpURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("mcl-update-\(UUID().uuidString)")
-            try binData.write(to: tmpURL, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpURL.path)
-
             let targetPath = SelfProtection.shared.resolvedExecutablePath
             let targetURL = URL(fileURLWithPath: targetPath)
-            let parentDir = targetURL.deletingLastPathComponent().path
+            let parentURL = targetURL.deletingLastPathComponent()
+            let parentDir = parentURL.path
 
             if FileManager.default.isWritableFile(atPath: parentDir) {
-                let backupPath = targetPath + ".old"
-                let hadExisting = FileManager.default.fileExists(atPath: targetPath)
-                try? FileManager.default.removeItem(atPath: backupPath)
-                if hadExisting {
-                    try FileManager.default.moveItem(atPath: targetPath, toPath: backupPath)
-                }
-                do {
-                    try FileManager.default.moveItem(atPath: tmpURL.path, toPath: targetPath)
-                    try? FileManager.default.removeItem(atPath: backupPath)
-                } catch {
+                // Stage temp binary in same parentDir for atomic rename on the same volume
+                let tmpURL = parentURL.appendingPathComponent(".mcl-update-\(UUID().uuidString)")
+                try binData.write(to: tmpURL, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpURL.path)
+
+                if Darwin.rename(tmpURL.path, targetPath) != 0 {
+                    let errMsg = String(cString: strerror(errno))
                     try? FileManager.default.removeItem(at: tmpURL)
-                    if hadExisting, FileManager.default.fileExists(atPath: backupPath) {
-                        try? FileManager.default.moveItem(atPath: backupPath, toPath: targetPath)
-                    }
-                    throw error
+                    fputs("Error: Failed to replace \(targetPath): \(errMsg)\n", stderr)
+                    return 1
                 }
             } else {
-                let cmd = "/bin/mv -f -- \(shellQuote(tmpURL.path)) \(shellQuote(targetPath)) && /bin/chmod 755 -- \(shellQuote(targetPath))"
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("mcl-update-\(UUID().uuidString)")
+                try binData.write(to: tmpURL, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpURL.path)
+
+                var parentStat = stat()
+                let chownPart = (stat(parentDir, &parentStat) == 0 && parentStat.st_uid == 0)
+                    ? " && /usr/sbin/chown 0:0 -- \(shellQuote(targetPath))"
+                    : ""
+                let cmd = "/bin/mv -f -- \(shellQuote(tmpURL.path)) \(shellQuote(targetPath)) && /bin/chmod 755 -- \(shellQuote(targetPath))\(chownPart)"
                 let res = SudoRunner.shared.runPrivilegedShell(
                     cmd,
                     reason: "Administrator privileges required to replace \(targetPath)."
@@ -272,7 +323,7 @@ enum SelfUpdater {
         if !privilegedPaths.isEmpty {
             let quoted = privilegedPaths.map { shellQuote($0) }.joined(separator: " ")
             let res = SudoRunner.shared.runPrivilegedShell(
-                "/bin/rm -rf -- \(quoted)",
+                "/bin/rm -f -- \(quoted)",
                 reason: "Administrator privileges required to remove \(privilegedPaths.joined(separator: ", "))."
             )
             guard res.success else {

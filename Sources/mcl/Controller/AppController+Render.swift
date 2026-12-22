@@ -64,18 +64,19 @@ extension AppController {
             case .taps: return state.brewTaps.count
             case .maintenance: return AppStateModel.maintenanceActions.count
             }
-        case .orphaned: return state.filteredIndices.count
-        case .dev:
-            switch state.devMode {
-            case .caches: return state.devPaths.count
-            case .workspaces: return state.devWorkspaces.count
-            case .pip: return state.devPipPackages.count
-            }
-        case .plugins: return state.plugins.count
+        case .orphaned, .dev, .plugins, .services:
+            return state.filteredIndices.count
         case .pkgs:
             return state.activePkgDetail != nil ? state.pkgBomFiles.count : state.filteredIndices.count
-        case .services: return state.services.count
         }
+    }
+
+    func sliceForViewport<T>(_ items: [T], range: Range<Int>) -> ArraySlice<T> {
+        guard !items.isEmpty, range.lowerBound < items.count else { return [] }
+        let lo = max(0, range.lowerBound)
+        let hi = min(items.count, range.upperBound)
+        guard lo < hi else { return [] }
+        return items[lo..<hi]
     }
 
     func render(forceFull: Bool) {
@@ -90,11 +91,17 @@ extension AppController {
             version: MclMeta.version
         )
 
-        let tabData = buildTabRenderData()
         let subTabs = currentSubTabs()
         let geom = listGeometry(for: size.height)
         let listY = geom.y
         let listH = geom.height
+
+        let totalCount = currentVisibleRowCount()
+        let clampedCursor = totalCount == 0 ? 0 : min(state.currentCursor, totalCount - 1)
+        let adjustedScroll = TUIWidgets.adjustScroll(cursor: clampedCursor, scrollOffset: state.currentScroll, viewportHeight: listH, totalCount: totalCount)
+        let visibleRange = adjustedScroll ..< min(totalCount, adjustedScroll + listH)
+
+        let tabData = buildTabRenderData(visibleRange: visibleRange)
 
         var nextY = 2
         if let subTabs {
@@ -138,14 +145,12 @@ extension AppController {
         // Divider before list
         buf.write(x: 0, y: nextY, text: String(repeating: "─", count: size.width), style: CellStyle(fg: Theme.border))
 
-        let clampedCursor = tabData.rows.isEmpty ? 0 : min(state.currentCursor, tabData.rows.count - 1)
-        let adjustedScroll = TUIWidgets.adjustScroll(cursor: clampedCursor, scrollOffset: state.currentScroll, viewportHeight: listH, totalCount: tabData.rows.count)
-
         TUIWidgets.drawVirtualList(
             into: buf,
             y: listY,
             height: listH,
             rows: tabData.rows,
+            totalCount: totalCount,
             cursor: clampedCursor,
             scrollOffset: adjustedScroll,
             emptyMessage: tabData.emptyMsg,
@@ -194,16 +199,16 @@ extension AppController {
         renderer.flush(buf, to: terminal, forceFull: forceFull)
     }
 
-    private func buildTabRenderData() -> TabRenderData {
+    private func buildTabRenderData(visibleRange: Range<Int>) -> TabRenderData {
         let sensitivity = ConfigStore.shared.current.searchSensitivity.displayName
         switch state.activeTab {
-        case .apps: return buildAppsRenderData(sensitivity: sensitivity)
-        case .homebrew: return buildHomebrewRenderData()
-        case .orphaned: return buildOrphanedRenderData(sensitivity: sensitivity)
-        case .dev: return buildDevRenderData(sensitivity: sensitivity)
-        case .plugins: return buildPluginsRenderData()
-        case .pkgs: return buildPkgsRenderData()
-        case .services: return buildServicesRenderData()
+        case .apps: return buildAppsRenderData(sensitivity: sensitivity, visibleRange: visibleRange)
+        case .homebrew: return buildHomebrewRenderData(visibleRange: visibleRange)
+        case .orphaned: return buildOrphanedRenderData(sensitivity: sensitivity, visibleRange: visibleRange)
+        case .dev: return buildDevRenderData(sensitivity: sensitivity, visibleRange: visibleRange)
+        case .plugins: return buildPluginsRenderData(visibleRange: visibleRange)
+        case .pkgs: return buildPkgsRenderData(visibleRange: visibleRange)
+        case .services: return buildServicesRenderData(visibleRange: visibleRange)
         }
     }
 

@@ -1,6 +1,5 @@
 import Foundation
 import Darwin
-import os
 
 public enum BundleRemovability: Sendable, Equatable {
     case removable
@@ -14,6 +13,23 @@ public struct TrashResult: Sendable {
     public let skippedProtectedCount: Int
     public let bundleFolderPath: String?
     public let error: String?
+    public let trashedURLs: [URL]
+
+    public init(
+        success: Bool,
+        trashedCount: Int,
+        skippedProtectedCount: Int,
+        bundleFolderPath: String?,
+        error: String?,
+        trashedURLs: [URL] = []
+    ) {
+        self.success = success
+        self.trashedCount = trashedCount
+        self.skippedProtectedCount = skippedProtectedCount
+        self.bundleFolderPath = bundleFolderPath
+        self.error = error
+        self.trashedURLs = trashedURLs
+    }
 }
 
 public final class TrashManager: Sendable {
@@ -171,16 +187,23 @@ public final class TrashManager: Sendable {
         ]
     }
 
-    /// Backward-compatible union of Layer A and Layer B protected paths.
-    public static var criticalSystemPaths: Set<String> {
-        protectedSubtreePrefixes.union(protectedExactPaths)
-    }
+    /// Precomputed lowercased firmlink-expanded sets for static Layer A and Layer B paths
+    /// so `isSafeToDelete` / `containsProtectedPath` avoid rebuilding ~120 normalized paths on every call.
+    private static let cachedLayerALower: Set<String> = expandedLowercasedSet(protectedSubtreePrefixes)
+    private static let cachedLayerBLower: Set<String> = expandedLowercasedSet(protectedExactPaths)
 
     /// Normalizes a raw absolute path before validation:
     /// strips trailing `/`, collapses `.` and `..`, rejects empty/relative paths and control chars (`\0`, `\n`, `\r`).
     public static func normalizePath(_ rawPath: String) -> String? {
         normalizeAbsolutePath(rawPath)
     }
+
+    private static let sipOrImmutableFlags: UInt32 =
+        UInt32(SF_RESTRICTED)
+        | UInt32(SF_IMMUTABLE)
+        | UInt32(SF_APPEND)
+        | UInt32(UF_IMMUTABLE)
+        | UInt32(UF_APPEND)
 
     /// Checks via `lstat` `st_flags` and `getxattr` (`com.apple.rootless`, `XATTR_NOFOLLOW`)
     /// whether an existing path is SIP-protected or immutable/append-only.
@@ -189,21 +212,10 @@ public final class TrashManager: Sendable {
             return false
         }
         var st = stat()
-        if lstat(normalized, &st) == 0 {
-            let protectedFlags = UInt32(SF_RESTRICTED)
-                | UInt32(SF_IMMUTABLE)
-                | UInt32(SF_APPEND)
-                | UInt32(UF_IMMUTABLE)
-                | UInt32(UF_APPEND)
-            if (st.st_flags & protectedFlags) != 0 {
-                return true
-            }
-        }
-        let xattrSize = getxattr(normalized, "com.apple.rootless", nil, 0, 0, XATTR_NOFOLLOW)
-        if xattrSize >= 0 {
+        if lstat(normalized, &st) == 0, (st.st_flags & sipOrImmutableFlags) != 0 {
             return true
         }
-        return false
+        return getxattr(normalized, "com.apple.rootless", nil, 0, 0, XATTR_NOFOLLOW) >= 0
     }
 
     /// Returns `true` if `path` is a strict ancestor directory that contains any Layer A protected path
@@ -223,7 +235,7 @@ public final class TrashManager: Sendable {
         let candidateVariants = Set(
             macOSPathVariantsLowercased(lexical) + macOSPathVariantsLowercased(resolved)
         )
-        let layerAVariantsLower = Self.expandedLowercasedSet(Self.protectedSubtreePrefixes)
+        let layerAVariantsLower = Self.cachedLayerALower
 
         for candidate in candidateVariants {
             if candidate == "/" {
@@ -265,20 +277,20 @@ public final class TrashManager: Sendable {
             return false
         }
 
-        let layerALower = Self.expandedLowercasedSet(Self.protectedSubtreePrefixes)
-        var layerBLower = Self.expandedLowercasedSet(Self.protectedExactPaths)
-        for appFolder in configStore.current.expandedAppFolders {
-            if let normApp = Self.normalizePath(appFolder) {
-                for v in macOSPathVariantsLowercased(normApp) {
-                    layerBLower.insert(v)
-                }
+        let layerALower = Self.cachedLayerALower
+        let staticLayerBLower = Self.cachedLayerBLower
+
+        // Layer 3a: Layer B exact container root check (static roots + dynamic customAppFolders)
+        for variant in allVariants {
+            if staticLayerBLower.contains(variant) {
+                return false
             }
         }
-
-        // Layer 3a: Layer B exact container root check
-        for variant in allVariants {
-            if layerBLower.contains(variant) {
-                return false
+        for appFolder in configStore.current.expandedAppFolders {
+            if let normApp = Self.normalizePath(appFolder) {
+                for v in macOSPathVariantsLowercased(normApp) where allVariants.contains(v) {
+                    return false
+                }
             }
         }
 
@@ -573,7 +585,8 @@ public final class TrashManager: Sendable {
             return .removable
         }
 
-        if Self.isSIPOrImmutable(atPath: normalized) {
+        if (rootStat.st_flags & Self.sipOrImmutableFlags) != 0
+            || getxattr(normalized, "com.apple.rootless", nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
             return .blocked(reason: "SIP or immutable item cannot be trashed: \(normalized)")
         }
 
@@ -585,57 +598,49 @@ public final class TrashManager: Sendable {
             sudoReason = sudoReason ?? "Directory is not readable: \(normalized)"
         }
 
-        // For non-symlink directories (e.g. `.app` bundles or containers), walk the tree without following symlinks.
+        // For non-symlink directories (e.g. `.app` bundles or containers), walk the tree via POSIX fts_open
+        // without following symlinks — single stat per entry, zero URL/Foundation allocations.
         if rootType == S_IFDIR {
-            let rootURL = URL(fileURLWithPath: normalized, isDirectory: true)
-            let enumPermError = OSAllocatedUnfairLock<String?>(initialState: nil)
+            let isUnderHome = normalized.lowercased().hasPrefix(homePath.lowercased() + "/")
+            if let dupPath = strdup(normalized) {
+                defer { free(dupPath) }
+                var paths: [UnsafeMutablePointer<CChar>?] = [dupPath, nil]
+                if let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) {
+                    defer { fts_close(fts) }
+                    while let ent = fts_read(fts) {
+                        let info = Int32(ent.pointee.fts_info)
+                        if info == FTS_DP { continue }
 
-            if let enumerator = FileManager.default.enumerator(
-                at: rootURL,
-                includingPropertiesForKeys: nil,
-                options: [],
-                errorHandler: { failingURL, error in
-                    if Self.isPermissionError(error) {
-                        enumPermError.withLock { current in
-                            if current == nil {
-                                current = "Inaccessible entry inside bundle: \(failingURL.path)"
+                        if info == FTS_DNR || info == FTS_ERR || info == FTS_NS {
+                            let err = ent.pointee.fts_errno
+                            if err == EACCES || err == EPERM, sudoReason == nil {
+                                let p = ent.pointee.fts_path.map { String(cString: $0) } ?? normalized
+                                sudoReason = "Inaccessible entry inside bundle: \(p)"
+                            }
+                            continue
+                        }
+
+                        guard let stp = ent.pointee.fts_statp, let cPath = ent.pointee.fts_path else { continue }
+                        let st = stp.pointee
+
+                        if (st.st_flags & Self.sipOrImmutableFlags) != 0 {
+                            return .blocked(reason: "SIP or immutable item inside bundle: \(String(cString: cPath))")
+                        }
+                        if (!isUnderHome || st.st_uid == 0),
+                           getxattr(cPath, "com.apple.rootless", nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
+                            return .blocked(reason: "SIP or immutable item inside bundle: \(String(cString: cPath))")
+                        }
+                        if sudoReason == nil {
+                            if currentUID != 0 && st.st_uid != currentUID {
+                                sudoReason = "Entry inside bundle is owned by another user (uid \(st.st_uid)): \(String(cString: cPath))"
+                            } else if info == FTS_D && access(cPath, R_OK | X_OK) != 0 {
+                                sudoReason = "Subdirectory inside bundle is not readable: \(String(cString: cPath))"
                             }
                         }
                     }
-                    return true
+                } else if access(normalized, R_OK | X_OK) != 0 {
+                    sudoReason = sudoReason ?? "Directory is not readable: \(normalized)"
                 }
-            ) {
-                for case let entryURL as URL in enumerator {
-                    let blockedReason: String? = autoreleasepool {
-                        let entryPath = entryURL.path
-                        if Self.isSIPOrImmutable(atPath: entryPath) {
-                            return "SIP or immutable item inside bundle: \(entryPath)"
-                        }
-                        var st = stat()
-                        if lstat(entryPath, &st) != 0 {
-                            if errno == EACCES || errno == EPERM {
-                                sudoReason = sudoReason ?? "Inaccessible entry inside bundle: \(entryPath)"
-                            }
-                            return nil
-                        }
-                        let entryType = st.st_mode & S_IFMT
-                        if currentUID != 0 && st.st_uid != currentUID {
-                            sudoReason = sudoReason ?? "Entry inside bundle is owned by another user (uid \(st.st_uid)): \(entryPath)"
-                        } else if entryType == S_IFDIR && access(entryPath, R_OK | X_OK) != 0 {
-                            sudoReason = sudoReason ?? "Subdirectory inside bundle is not readable: \(entryPath)"
-                        }
-                        return nil
-                    }
-                    if let blockedReason {
-                        return .blocked(reason: blockedReason)
-                    }
-                }
-            } else if access(normalized, R_OK | X_OK) != 0 {
-                sudoReason = sudoReason ?? "Directory is not readable: \(normalized)"
-            }
-
-            if sudoReason == nil, let captured = enumPermError.withLock({ $0 }) {
-                sudoReason = captured
             }
         }
 
@@ -772,45 +777,61 @@ public final class TrashManager: Sendable {
         }
 
         // Unprivileged native Trash (Finder Put Back + external volume .Trashes/<uid>)
-        var movedCount = 0
+        var trashedURLs: [URL] = []
         var nonPermError: String? = nil
 
         for url in unprivilegedURLs {
             do {
                 try fm.trashItem(at: url, resultingItemURL: nil)
-                movedCount += 1
+                trashedURLs.append(url)
             } catch {
                 if Self.isPermissionError(error) {
                     sudoURLs.append(url)
                 } else {
-                    nonPermError = error.localizedDescription
+                    nonPermError = nonPermError ?? error.localizedDescription
                 }
             }
         }
 
         if sudoURLs.isEmpty {
-            if let nonPermError, movedCount == 0 {
+            if let nonPermError {
                 return TrashResult(
                     success: false,
-                    trashedCount: 0,
+                    trashedCount: trashedURLs.count,
                     skippedProtectedCount: skipped,
                     bundleFolderPath: nil,
-                    error: nonPermError
+                    error: nonPermError,
+                    trashedURLs: trashedURLs
                 )
             }
             return TrashResult(
-                success: movedCount > 0,
-                trashedCount: movedCount,
+                success: !trashedURLs.isEmpty,
+                trashedCount: trashedURLs.count,
                 skippedProtectedCount: skipped,
                 bundleFolderPath: nil,
-                error: movedCount > 0 ? nil : (nonPermError ?? blockedError ?? "No existing files to delete")
+                error: !trashedURLs.isEmpty ? nil : (blockedError ?? "No existing files to delete"),
+                trashedURLs: trashedURLs
+            )
+        }
+
+        // Ensure ~/.Trash exists (and is not a symlink) from the unprivileged user process
+        // so the privileged command can use atomic `/bin/mkdir -m 700 -- <bundle>` without `-p`.
+        if !fm.fileExists(atPath: trashPath) {
+            try? fm.createDirectory(atPath: trashPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        guard !isSymlinkAtPath(trashPath) else {
+            return TrashResult(
+                success: false,
+                trashedCount: trashedURLs.count,
+                skippedProtectedCount: skipped + sudoURLs.count,
+                bundleFolderPath: nil,
+                error: "Refused: ~/.Trash is a symbolic link",
+                trashedURLs: trashedURLs
             )
         }
 
         // Privileged sudo bundle path: `~/.Trash/<bundle>_<ts>/`
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let timestamp = formatter.string(from: Date())
+        let timestamp = Self.trashTimestampString()
 
         let rawFolderName = bundleName
             ?? sudoURLs.first?.deletingPathExtension().lastPathComponent
@@ -833,7 +854,7 @@ public final class TrashManager: Sendable {
         )
 
         // Only move items that still exist on disk and pass privileged ancestor/symlink-swap validation
-        var validatedPrivilegedPairs: [(sourcePath: String, dest: String)] = []
+        var validatedPrivilegedPairs: [(originalURL: URL, sourcePath: String, dest: String)] = []
         var privilegedValidationError: String? = nil
 
         for pair in movePairs {
@@ -842,7 +863,7 @@ public final class TrashManager: Sendable {
             }
             let check = Self.validatePrivilegedSourcePath(pair.source.path)
             if let canonicalSource = check.canonicalPath {
-                validatedPrivilegedPairs.append((sourcePath: canonicalSource, dest: pair.dest))
+                validatedPrivilegedPairs.append((originalURL: pair.source, sourcePath: canonicalSource, dest: pair.dest))
             } else {
                 skipped += 1
                 privilegedValidationError = check.error
@@ -850,12 +871,14 @@ public final class TrashManager: Sendable {
         }
 
         guard !validatedPrivilegedPairs.isEmpty else {
+            let combinedErr = nonPermError ?? privilegedValidationError ?? "No existing files to delete"
             return TrashResult(
-                success: movedCount > 0,
-                trashedCount: movedCount,
+                success: !trashedURLs.isEmpty && nonPermError == nil,
+                trashedCount: trashedURLs.count,
                 skippedProtectedCount: skipped,
                 bundleFolderPath: nil,
-                error: movedCount > 0 ? nil : (privilegedValidationError ?? "No existing files to delete")
+                error: (!trashedURLs.isEmpty && nonPermError == nil) ? nil : combinedErr,
+                trashedURLs: trashedURLs
             )
         }
 
@@ -865,19 +888,22 @@ public final class TrashManager: Sendable {
             guard sudoRunner.authenticateIfNeeded(reason: reason) else {
                 return TrashResult(
                     success: false,
-                    trashedCount: movedCount,
+                    trashedCount: trashedURLs.count,
                     skippedProtectedCount: skipped,
                     bundleFolderPath: nil,
-                    error: "sudo authentication cancelled or failed"
+                    error: "sudo authentication cancelled or failed",
+                    trashedURLs: trashedURLs
                 )
             }
         }
 
-        let chunks = Self.chunkPrivilegedMoves(validatedPrivilegedPairs)
+        let moveTuples = validatedPrivilegedPairs.map { (sourcePath: $0.sourcePath, dest: $0.dest) }
+        let chunks = Self.chunkPrivilegedMoves(moveTuples)
         let uid = getuid()
         let gid = getgid()
         let quotedBundle = shellQuote(bundleFolderPath)
-        let mkdirCmd = "/bin/mkdir -p -- \(quotedBundle)"
+        // Atomic mkdir without `-p`: fails with EEXIST if path was raced/replaced by a symlink
+        let mkdirCmd = "/bin/mkdir -m 700 -- \(quotedBundle)"
         let chownGuardCmd = "if [ -d \(quotedBundle) ] && [ ! -L \(quotedBundle) ]; then /usr/sbin/chown -hR \(uid):\(gid) -- \(quotedBundle); fi"
 
         if chunks.count == 1 {
@@ -898,12 +924,14 @@ public final class TrashManager: Sendable {
                     (destName: URL(fileURLWithPath: $0.dest).lastPathComponent, originalPath: $0.sourcePath)
                 }
                 _ = try? Self.writeRestorePathsManifest(entries: manifestEntries, in: bundleFolderPath)
+                let allTrashed = trashedURLs + validatedPrivilegedPairs.map(\.originalURL)
                 return TrashResult(
-                    success: true,
-                    trashedCount: movedCount + validatedPrivilegedPairs.count,
+                    success: nonPermError == nil,
+                    trashedCount: allTrashed.count,
                     skippedProtectedCount: skipped,
                     bundleFolderPath: bundleFolderPath,
-                    error: nil
+                    error: nonPermError,
+                    trashedURLs: allTrashed
                 )
             }
             let partialMovedPairs = validatedPrivilegedPairs.filter {
@@ -915,13 +943,14 @@ public final class TrashManager: Sendable {
                 }
                 _ = try? Self.writeRestorePathsManifest(entries: manifestEntries, in: bundleFolderPath)
             }
-            let totalMoved = movedCount + partialMovedPairs.count
+            let allTrashed = trashedURLs + partialMovedPairs.map(\.originalURL)
             return TrashResult(
                 success: false,
-                trashedCount: totalMoved,
+                trashedCount: allTrashed.count,
                 skippedProtectedCount: skipped,
                 bundleFolderPath: partialMovedPairs.isEmpty ? nil : bundleFolderPath,
-                error: sudoRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                error: sudoRes.output.trimmingCharacters(in: .whitespacesAndNewlines),
+                trashedURLs: allTrashed
             )
         }
 
@@ -966,23 +995,26 @@ public final class TrashManager: Sendable {
                 }
                 _ = try? Self.writeRestorePathsManifest(entries: manifestEntries, in: bundleFolderPath)
             }
-            let totalMoved = movedCount + partialMovedPairs.count
+            let allTrashed = trashedURLs + partialMovedPairs.map(\.originalURL)
             return TrashResult(
                 success: false,
-                trashedCount: totalMoved,
+                trashedCount: allTrashed.count,
                 skippedProtectedCount: skipped,
                 bundleFolderPath: partialMovedPairs.isEmpty ? nil : bundleFolderPath,
-                error: batchError
+                error: batchError,
+                trashedURLs: allTrashed
             )
         }
 
         if !chownRes.success {
+            let allTrashed = trashedURLs + validatedPrivilegedPairs.map(\.originalURL)
             return TrashResult(
                 success: false,
-                trashedCount: movedCount + validatedPrivilegedPairs.count,
+                trashedCount: allTrashed.count,
                 skippedProtectedCount: skipped,
                 bundleFolderPath: bundleFolderPath,
-                error: "Moved items to Trash, but failed to restore ownership: \(chownRes.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+                error: "Moved items to Trash, but failed to restore ownership: \(chownRes.output.trimmingCharacters(in: .whitespacesAndNewlines))",
+                trashedURLs: allTrashed
             )
         }
 
@@ -990,13 +1022,15 @@ public final class TrashManager: Sendable {
             (destName: URL(fileURLWithPath: $0.dest).lastPathComponent, originalPath: $0.sourcePath)
         }
         _ = try? Self.writeRestorePathsManifest(entries: manifestEntries, in: bundleFolderPath)
+        let allTrashed = trashedURLs + validatedPrivilegedPairs.map(\.originalURL)
 
         return TrashResult(
-            success: true,
-            trashedCount: movedCount + validatedPrivilegedPairs.count,
+            success: nonPermError == nil,
+            trashedCount: allTrashed.count,
             skippedProtectedCount: skipped,
             bundleFolderPath: bundleFolderPath,
-            error: nil
+            error: nonPermError,
+            trashedURLs: allTrashed
         )
     }
 
@@ -1031,6 +1065,14 @@ public final class TrashManager: Sendable {
             chunks.append(current)
         }
         return chunks
+    }
+
+    private static func trashTimestampString() -> String {
+        var t = time(nil)
+        var tm = Darwin.tm()
+        guard localtime_r(&t, &tm) != nil else { return "0000-00-00_00-00-00" }
+        func pad(_ v: Int32) -> String { v < 10 ? "0\(v)" : "\(v)" }
+        return "\(Int(tm.tm_year) + 1900)-\(pad(tm.tm_mon + 1))-\(pad(tm.tm_mday))_\(pad(tm.tm_hour))-\(pad(tm.tm_min))-\(pad(tm.tm_sec))"
     }
 
     private static func sanitizeBundleFolderName(_ raw: String) -> String {

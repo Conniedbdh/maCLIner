@@ -178,11 +178,13 @@ public enum TUIWidgets {
     }
 
     /// Draws a virtualized scrollable list inside `[y ..< y + height]`.
+    /// When `totalCount` is provided, `rows` is treated as the pre-sliced visible window starting at `scrollOffset`.
     public static func drawVirtualList(
         into buf: ScreenBuffer,
         y: Int,
         height: Int,
         rows: [ListRow],
+        totalCount: Int? = nil,
         cursor: Int,
         scrollOffset: Int,
         emptyMessage: String,
@@ -193,7 +195,10 @@ public enum TUIWidgets {
         let w = buf.width
         buf.fillRect(x: 0, y: y, w: w, h: height, style: .plain)
 
-        if rows.isEmpty {
+        let effectiveTotal = totalCount ?? rows.count
+        let isPreSliced = totalCount != nil
+
+        if effectiveTotal == 0 || rows.isEmpty {
             let msg = isLoading
                 ? "\(spinnerFrame(tick: tick)) \(loadingMessage)"
                 : emptyMessage
@@ -204,10 +209,12 @@ public enum TUIWidgets {
             return
         }
 
-        let visibleCount = min(height, max(0, rows.count - scrollOffset))
+        let visibleCount = isPreSliced
+            ? min(height, rows.count)
+            : min(height, max(0, rows.count - scrollOffset))
         for i in 0..<visibleCount {
             let rowIdx = scrollOffset + i
-            let row = rows[rowIdx]
+            let row = isPreSliced ? rows[i] : rows[rowIdx]
             let isFocused = rowIdx == cursor
             let bg: ANSIColor = isFocused ? Theme.selectedBg : .default
             let drawY = y + i
@@ -281,9 +288,9 @@ public enum TUIWidgets {
         }
 
         // Subtle scrollbar on rightmost column if list overflows
-        if rows.count > height && height > 2 {
-            let thumbH = max(1, (height * height) / rows.count)
-            let maxScroll = max(1, rows.count - height)
+        if effectiveTotal > height && height > 2 {
+            let thumbH = max(1, (height * height) / effectiveTotal)
+            let maxScroll = max(1, effectiveTotal - height)
             let thumbY = y + (scrollOffset * (height - thumbH)) / maxScroll
             for row in y..<(y + height) {
                 let ch = (row >= thumbY && row < thumbY + thumbH) ? "┃" : "│"
@@ -447,108 +454,6 @@ public enum TUIWidgets {
         }
         return max(0, offset)
     }
-}
-
-/// Deduplicates canonical paths (case-insensitive APFS, trailing slashes stripped) and collapses
-/// child paths whose ancestor directory is already present in the same batch, preserving order.
-public func deduplicateBatchRelatedFiles(_ files: [AppRelatedFile]) -> [AppRelatedFile] {
-    guard !files.isEmpty else { return [] }
-
-    var uniqueEntries: [(file: AppRelatedFile, key: String)] = []
-    uniqueEntries.reserveCapacity(files.count)
-    var seenKeys = Set<String>()
-
-    for file in files {
-        let rawPath = file.url.path
-        let normalized = normalizeAbsolutePath(rawPath) ?? {
-            var p = file.url.standardizedFileURL.path
-            while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
-            return p
-        }()
-        let key = normalized.lowercased()
-        if seenKeys.insert(key).inserted {
-            uniqueEntries.append((file: file, key: key))
-        }
-    }
-
-    var result: [AppRelatedFile] = []
-    result.reserveCapacity(uniqueEntries.count)
-
-    for entry in uniqueEntries {
-        let key = entry.key
-        var hasAncestor = false
-        var cursor = key
-        while let slash = cursor.lastIndex(of: "/"), slash != cursor.startIndex {
-            cursor = String(cursor[..<slash])
-            if seenKeys.contains(cursor) {
-                hasAncestor = true
-                break
-            }
-        }
-        if !hasAncestor && key != "/" && seenKeys.contains("/") {
-            hasAncestor = true
-        }
-        if !hasAncestor {
-            result.append(entry.file)
-        }
-    }
-
-    return result
-}
-
-/// Validates a custom application folder path added in Settings.
-/// Expands tilde, normalizes, rejects root/home/system subtrees, and verifies an existing directory.
-public func validateCustomAppFolder(_ rawPath: String) -> (normalizedPath: String?, error: String?) {
-    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
-        return (nil, "Folder path cannot be empty")
-    }
-
-    let expanded = expandTilde(trimmed)
-    guard let normalized = normalizeAbsolutePath(expanded) else {
-        return (nil, "Folder path must be an absolute path")
-    }
-
-    let homeLower = (normalizeAbsolutePath(homePath) ?? homePath).lowercased()
-    let forbiddenRoots = [
-        "/system", "/bin", "/sbin", "/usr", "/etc",
-        "/private", "/var", "/dev", "/library"
-    ]
-
-    func isForbidden(_ path: String) -> String? {
-        let lower = path.lowercased()
-        if lower == "/" {
-            return "Root directory (/) cannot be added as an app folder"
-        }
-        if lower == homeLower {
-            return "Home directory (~) cannot be added as an app folder"
-        }
-        for root in forbiddenRoots {
-            if lower == root || lower.hasPrefix(root + "/") {
-                return "System/protected path cannot be added as an app folder: \(sanitizeDisplayName(path))"
-            }
-        }
-        return nil
-    }
-
-    if let reason = isForbidden(normalized) {
-        return (nil, reason)
-    }
-
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir) else {
-        return (nil, "Folder does not exist: \(sanitizeDisplayName(abbreviateHome(normalized)))")
-    }
-    guard isDir.boolValue else {
-        return (nil, "Path is not a directory: \(sanitizeDisplayName(abbreviateHome(normalized)))")
-    }
-
-    let resolved = resolvePathIncludingDanglingSymlink(normalized)
-    if let reason = isForbidden(resolved) {
-        return (nil, reason)
-    }
-
-    return (normalized, nil)
 }
 
 /// Maps visible filtered row positions (`0..<result.count`) to real indices in `items`.

@@ -3,23 +3,53 @@ import MclCore
 import MclTUI
 
 extension AppController {
-    func loadHomebrew(force: Bool) async {
-        guard !state.brewLoading else { return }
+    func startHomebrewLoad(force: Bool) {
+        if state.brewLoading && !force { return }
         state.brewInstalled = HomebrewService.isInstalled
-        guard state.brewInstalled else {
-            state.brewLoaded = true
-            return
-        }
+        guard state.brewInstalled else { state.brewLoaded = true; return }
         state.brewLoading = true
-        async let pkgs = HomebrewService.loadInstalledPackages()
-        async let taps = HomebrewService.listTaps()
-        let (loadedPkgs, loadedTaps) = await (pkgs, taps)
-        state.brewPackages = loadedPkgs
-        state.brewTaps = loadedTaps
-        state.brewMaintenance = await HomebrewService.loadMaintenanceStatus(installed: loadedPkgs)
-        state.brewLoaded = true
-        state.brewLoading = false
-        clampCursor(for: .homebrew, count: currentVisibleRowCount())
+        if force { state.brewMaintenanceLoaded = false }
+        scans.run(.homebrew) { [weak self] isCurrent in
+            if force { await SystemInventoryCache.shared.invalidateUserInventory() }
+            async let pkgsRes = HomebrewService.loadInstalledPackagesDetailed()
+            async let taps = HomebrewService.listTaps()
+            let (loadedPkgsRes, loadedTaps) = await (pkgsRes, taps)
+            guard let self, isCurrent() else { return }
+            if let err = loadedPkgsRes.error {
+                self.state.setStatus("Homebrew error: \(err)", isError: true)
+            } else {
+                self.state.brewPackages = loadedPkgsRes.packages
+            }
+            self.state.brewTaps = loadedTaps
+            let fallbackEnv = self.state.brewMaintenanceEnv
+                ?? HomebrewService.BrewEnvironmentInfo(brewVersion: "…", cacheSize: 0, analyticsEnabled: false)
+            self.state.brewMaintenance = HomebrewService.makeMaintenanceStatus(env: fallbackEnv, installed: self.state.brewPackages)
+            self.state.brewLoaded = true
+            self.state.brewLoading = false
+            self.clampCursor(for: .homebrew, count: self.currentVisibleRowCount())
+            if self.state.brewSubTab == .maintenance && (!self.state.brewMaintenanceLoaded || force) {
+                self.startHomebrewMaintenanceLoad(force: force)
+            }
+        }
+    }
+
+    func startHomebrewMaintenanceLoad(force: Bool) {
+        guard state.brewInstalled else { return }
+        if !force && (state.brewMaintenanceLoaded || state.brewMaintenanceLoading) { return }
+        state.brewMaintenanceLoading = true
+        scans.run(.homebrewMaintenance) { [weak self] isCurrent in
+            let loadedEnv = await HomebrewService.fetchMaintenanceEnvironment()
+            guard let self, isCurrent() else { return }
+            self.state.brewMaintenanceEnv = loadedEnv
+            self.state.brewMaintenance = HomebrewService.makeMaintenanceStatus(env: loadedEnv, installed: self.state.brewPackages)
+            self.state.brewMaintenanceLoaded = true
+            self.state.brewMaintenanceLoading = false
+        }
+    }
+
+    func loadHomebrew(force: Bool) async {
+        startHomebrewLoad(force: force)
+        await scans.wait(.homebrew)
     }
 
     func runBrewCatalogSearch(query: String) async {
@@ -39,12 +69,14 @@ extension AppController {
             state.cursors[.homebrew] = 0
             state.scrolls[.homebrew] = 0
             state.selectedBrewIds.removeAll()
+            if state.brewSubTab == .maintenance { startHomebrewMaintenanceLoad(force: false) }
         case .char("M"):
             state.resetFilter()
             state.brewSubTab = state.brewSubTab.prevMainMode()
             state.cursors[.homebrew] = 0
             state.scrolls[.homebrew] = 0
             state.selectedBrewIds.removeAll()
+            if state.brewSubTab == .maintenance { startHomebrewMaintenanceLoad(force: false) }
         case .char("i"), .char("I"):
             state.resetFilter()
             if state.brewSubTab == .taps {
@@ -136,7 +168,32 @@ extension AppController {
                     let res = await HomebrewService.install(package: pkg)
                     self.redrawIfNeeded()
                     self.state.setStatus(res.message, isError: !res.success)
-                    if res.success { await self.loadHomebrew(force: true) }
+                    if res.success {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
+                        if pkg.isCask {
+                            self.state.appsLoaded = false
+                            self.state.orphansLoaded = false
+                        }
+                        await self.loadHomebrew(force: true)
+                        let installedIds = Set(self.state.brewPackages.map(\.id))
+                        self.state.brewCatalogResults = self.state.brewCatalogResults.map { item in
+                            BrewPackage(
+                                name: item.name,
+                                displayName: item.displayName,
+                                description: item.description,
+                                homepage: item.homepage,
+                                installedVersion: item.installedVersion,
+                                latestVersion: item.latestVersion,
+                                isCask: item.isCask,
+                                isOutdated: item.isOutdated,
+                                isPinned: item.isPinned,
+                                tap: item.tap,
+                                dependencies: item.dependencies,
+                                caveats: item.caveats,
+                                isInstalled: installedIds.contains(item.id)
+                            )
+                        }
+                    }
                 }
             }
         case .taps:
@@ -202,6 +259,13 @@ extension AppController {
                     self.redrawIfNeeded()
                     self.state.selectedBrewIds.removeAll()
                     self.state.setStatus(res.message, isError: !res.success)
+                    if res.success {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
+                        if safe.contains(where: \.isCask) {
+                            self.state.appsLoaded = false
+                            self.state.orphansLoaded = false
+                        }
+                    }
                     await self.loadHomebrew(force: true)
                 }
             }
@@ -232,7 +296,7 @@ extension AppController {
         return []
     }
 
-    func buildHomebrewRenderData() -> TabRenderData {
+    func buildHomebrewRenderData(visibleRange: Range<Int>) -> TabRenderData {
         if !state.brewInstalled {
             return TabRenderData(
                 leftInfo: "Homebrew not detected",
@@ -250,8 +314,9 @@ extension AppController {
         let modeHeader = state.brewSubTab.title
         switch state.brewSubTab {
         case .installed:
-            let list = state.filteredIndices.map { state.brewPackages[$0] }
-            let rows = list.map { pkg in
+            let indices = state.filteredIndices
+            let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
+                let pkg = state.brewPackages[idx]
                 let badge: String
                 let color: ANSIColor
                 if pkg.isSelfProtected {
@@ -280,7 +345,7 @@ extension AppController {
                     isDrillable: true
                 )
             }
-            let countLabel = state.filterQuery.isEmpty ? "\(list.count) package(s)" : "\(list.count)/\(state.brewPackages.count) package(s)"
+            let countLabel = state.filterQuery.isEmpty ? "\(indices.count) package(s)" : "\(indices.count)/\(state.brewPackages.count) package(s)"
             return TabRenderData(
                 leftInfo: countLabel,
                 rightInfo: "\(state.brewMaintenance.installedFormulaCount)F / \(state.brewMaintenance.installedCaskCount)C · \(state.brewMaintenance.outdatedCount) outdated",
@@ -301,7 +366,7 @@ extension AppController {
             )
         case .catalog:
             let list = state.brewCatalogResults
-            let rows = list.map { pkg in
+            let rows = sliceForViewport(list, range: visibleRange).map { pkg in
                 ListRow(
                     id: pkg.id,
                     title: pkg.name,
@@ -328,7 +393,7 @@ extension AppController {
             )
         case .taps:
             let list = state.brewTaps
-            let rows = list.map { tap in
+            let rows = sliceForViewport(list, range: visibleRange).map { tap in
                 ListRow(
                     id: tap.id,
                     title: tap.name,
@@ -355,12 +420,12 @@ extension AppController {
             )
         case .maintenance:
             let st = state.brewMaintenance
-            let rows = AppStateModel.maintenanceActions.map { act in
+            let rows = sliceForViewport(AppStateModel.maintenanceActions, range: visibleRange).map { act in
                 let right: String
                 switch act.id {
-                case "cleanup": right = "Cache: \(formatBytes(st.cacheSize))"
+                case "cleanup": right = state.brewMaintenanceLoaded ? "Cache: \(formatBytes(st.cacheSize))" : "Cache: …"
                 case "upgrade_all": right = "\(st.outdatedCount) outdated"
-                case "toggle_analytics": right = st.analyticsEnabled ? "ON" : "OFF"
+                case "toggle_analytics": right = state.brewMaintenanceLoaded ? (st.analyticsEnabled ? "ON" : "OFF") : "…"
                 default: right = "RUN"
                 }
                 return ListRow(
@@ -375,9 +440,9 @@ extension AppController {
             }
             return TabRenderData(
                 leftInfo: "Homebrew Maintenance",
-                rightInfo: st.brewVersion,
+                rightInfo: state.brewMaintenanceLoaded ? st.brewVersion : "Loading…",
                 rows: rows,
-                isLoading: state.brewLoading,
+                isLoading: state.brewLoading || state.brewMaintenanceLoading,
                 loadingMsg: "Checking Homebrew status...",
                 emptyMsg: "",
                 contextTitle: "Homebrew · \(modeHeader)",

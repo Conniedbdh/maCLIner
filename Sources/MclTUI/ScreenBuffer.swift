@@ -5,6 +5,12 @@ import Foundation
 /// spoof paths or corrupt TUI layout.
 public func sanitizeDisplayName(_ raw: String) -> String {
     guard !raw.isEmpty else { return raw }
+    // Fast zero-allocation UTF-8 scan: printable ASCII, Cyrillic (0xD0..0xD1), and standard UTF-8 pass untouched
+    let needsSanitize = raw.utf8.contains { b in
+        b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2
+    }
+    if !needsSanitize { return raw }
+
     let scalars = Array(raw.unicodeScalars)
     let count = scalars.count
     var out = String.UnicodeScalarView()
@@ -230,6 +236,17 @@ public final class ScreenBuffer {
         }
     }
 
+    private func clearWidePartners(rowOffset: Int, col: Int) {
+        let idx = rowOffset + col
+        if cells[idx].isContinuation && col > 0 {
+            cells[idx - 1] = ScreenCell(text: " ", style: cells[idx - 1].style, isContinuation: false)
+            cells[idx] = ScreenCell(text: " ", style: cells[idx].style, isContinuation: false)
+        }
+        if col + 1 < width && cells[idx + 1].isContinuation {
+            cells[idx + 1] = ScreenCell(text: " ", style: cells[idx + 1].style, isContinuation: false)
+        }
+    }
+
     @discardableResult
     public func write(x: Int, y: Int, text: String, style: CellStyle = .plain, maxWidth: Int? = nil) -> Int {
         guard y >= 0, y < height, x < width else { return 0 }
@@ -249,17 +266,26 @@ public final class ScreenBuffer {
             if col + cw > limit {
                 // If truncating and space permits, place ellipsis on last column
                 if col > 0 && limit >= 4 {
-                    let prevIdx = rowOffset + x + col - 1
-                    if prevIdx >= rowOffset && prevIdx < rowOffset + width && !cells[prevIdx].isContinuation {
-                        cells[prevIdx] = ScreenCell(text: "…", style: style)
+                    let prevCol = x + col - 1
+                    if prevCol >= 0 && prevCol < width {
+                        let prevIdx = rowOffset + prevCol
+                        if cells[prevIdx].isContinuation && prevCol > 0 {
+                            cells[prevIdx - 1] = ScreenCell(text: "…", style: style, isContinuation: false)
+                            cells[prevIdx] = ScreenCell(text: " ", style: style, isContinuation: false)
+                        } else {
+                            clearWidePartners(rowOffset: rowOffset, col: prevCol)
+                            cells[prevIdx] = ScreenCell(text: "…", style: style, isContinuation: false)
+                        }
                     }
                 }
                 break
             }
             let targetX = x + col
             if targetX >= 0 && targetX < width {
+                clearWidePartners(rowOffset: rowOffset, col: targetX)
                 cells[rowOffset + targetX] = ScreenCell(text: String(ch), style: style, isContinuation: false)
                 if cw == 2 && targetX + 1 < width {
+                    clearWidePartners(rowOffset: rowOffset, col: targetX + 1)
                     cells[rowOffset + targetX + 1] = ScreenCell(text: "", style: style, isContinuation: true)
                 }
             }
@@ -272,9 +298,15 @@ public final class ScreenBuffer {
         guard let first = ch.unicodeScalars.first else { return 0 }
         let v = first.value
         if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) { return 0 }
-        // Emoji & wide pictographs
-        if v >= 0x1F300 && v <= 0x1FAFF { return 2 }
-        if v >= 0x2600 && v <= 0x26FF {
+        // Emoji, flags & wide pictographs
+        if v >= 0x1F000 && v <= 0x1FAFF { return 2 }
+        if v >= 0x2300 && v <= 0x23FF { return 2 }
+        if v == 0x2705 || v == 0x2728 || v == 0x274C || v == 0x274E
+            || (v >= 0x2753 && v <= 0x2755) || v == 0x2757
+            || v == 0x2B50 || v == 0x2B55 {
+            return 2
+        }
+        if v >= 0x2600 && v <= 0x27BF {
             // Check emoji presentation selector or known wide symbols
             if ch.unicodeScalars.contains(where: { $0.value == 0xFE0F }) { return 2 }
             if v == 0x26A0 { return 1 } // ⚠ without VS16
@@ -310,14 +342,8 @@ public final class ScreenRenderer {
         let full = forceFull || previous == nil || previous?.width != current.width || previous?.height != current.height
 
         var out = ""
-        out.reserveCapacity(current.width * current.height * 2)
-        // Synchronized update start (prevents tearing in iTerm2/Ghostty/Warp/Kitty/Terminal)
-        out += "\u{1B}[?2026h"
-        if full {
-            out += "\u{1B}[H"
-        }
-
         var lastStyle: CellStyle? = nil
+        var changedRows = 0
 
         for y in 0..<current.height {
             let rowStart = y * current.width
@@ -332,6 +358,16 @@ public final class ScreenRenderer {
                 if !rowChanged { continue }
             }
 
+            if changedRows == 0 {
+                out.reserveCapacity(full ? current.width * current.height * 2 : current.width * 8)
+                // Synchronized update start (prevents tearing in iTerm2/Ghostty/Warp/Kitty/Terminal)
+                out += "\u{1B}[?2026h"
+                if full {
+                    out += "\u{1B}[H"
+                }
+            }
+            changedRows += 1
+
             out += "\u{1B}[\(y + 1);1H"
             for x in 0..<current.width {
                 let cell = current.cells[rowStart + x]
@@ -344,12 +380,18 @@ public final class ScreenRenderer {
             }
         }
 
+        guard changedRows > 0 else { return }
+
         out += "\u{1B}[0m\u{1B}[?2026l"
         terminal.writeRaw(out)
 
-        // Snapshot into previous buffer
-        let copy = ScreenBuffer(width: current.width, height: current.height)
-        copy.cells = current.cells
-        previous = copy
+        // Reuse previous buffer in-place when dimensions match
+        if let prev = previous, prev.width == current.width, prev.height == current.height {
+            prev.cells = current.cells
+        } else {
+            let copy = ScreenBuffer(width: current.width, height: current.height)
+            copy.cells = current.cells
+            previous = copy
+        }
     }
 }

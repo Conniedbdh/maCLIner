@@ -98,6 +98,7 @@ public struct Locations: Sendable {
             "\(h)/Library/Application Support/Caches",
             "\(h)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments",
             "\(h)/Library/Containers",
+            "\(h)/Library/Group Containers",
             "\(h)/Library/Caches",
             "\(h)/Library/HTTPStorages",
             "\(h)/Library/Internet Plug-Ins",
@@ -158,6 +159,7 @@ public struct Locations: Sendable {
                 "\(h)/Library/ColorPickers"
             ],
             "Fonts": [
+                "/Library/Fonts",
                 "\(h)/Library/Fonts"
             ],
             "Dictionaries": [

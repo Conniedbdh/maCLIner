@@ -29,17 +29,18 @@ if [ -z "$DOWNLOAD_URL" ]; then
 fi
 
 case "$DOWNLOAD_URL" in
-    https://*) ;;
+    https://github.com/*|https://*.githubusercontent.com/*) ;;
     *)
-        echo "Error: Refusing non-HTTPS binary download URL: $DOWNLOAD_URL" >&2
+        echo "Error: Refusing untrusted binary download URL: $DOWNLOAD_URL" >&2
         exit 1
         ;;
 esac
 
 ASSET_NAME="$(basename "$DOWNLOAD_URL")"
+ESCAPED_ASSET_NAME="$(printf '%s' "$ASSET_NAME" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
 
 # Fail-closed: require a SHA-256 checksum asset in the release before installing
-SHA_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE "\"browser_download_url\":[[:space:]]*\"[^\"]*/${ASSET_NAME}\\.sha256\"" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+SHA_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE "\"browser_download_url\":[[:space:]]*\"[^\"]*/${ESCAPED_ASSET_NAME}\\.sha256\"" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
 if [ -z "$SHA_URL" ]; then
     SHA_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url":[[:space:]]*"[^"]*(\.sha256|checksums\.txt|sha256sums\.txt)"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
 fi
@@ -50,9 +51,9 @@ if [ -z "$SHA_URL" ]; then
 fi
 
 case "$SHA_URL" in
-    https://*) ;;
+    https://github.com/*|https://*.githubusercontent.com/*) ;;
     *)
-        echo "Error: Refusing non-HTTPS SHA-256 checksum URL: $SHA_URL" >&2
+        echo "Error: Refusing untrusted SHA-256 checksum URL: $SHA_URL" >&2
         exit 1
         ;;
 esac

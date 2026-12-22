@@ -1056,7 +1056,7 @@ struct MclCoreTests {
         // User-owned read-only (0o444) files inside a writable directory must stay `.removable` (e.g. Go modcache)
         try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: lockedFile.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedFile.path) }
-        #expect(TrashManager.shared.checkBundleRemovable(at: bundleDir) == .removable)
+        #expect(TrashManager.shared.checkBundleRemovable(at: sampleDir) == .removable)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedFile.path)
 
         // 3. PluginScanner Audio extension allowlist + Motion Templates guard
@@ -1238,5 +1238,597 @@ struct MclCoreTests {
         #expect(AppScanner.resolveDisplayAppName(infoDict: vscodeInfo, bundleURL: vscodeURL) == "Visual Studio Code")
         let dottedAppURL = URL(fileURLWithPath: "/Applications/My.app.Tool.app")
         #expect(AppScanner.resolveDisplayAppName(infoDict: [:], bundleURL: dottedAppURL) == "My.app.Tool")
+    }
+
+    // MARK: - Scanner Bug Fix Regression Tests
+
+    @Test("AppPathsFetcher matches reverse-DNS folders in Strict mode without stripping last segment and protects shared framework cache roots")
+    func reverseDNSFolderMatchingAndSparkleRootGuard() async throws {
+        // 1. stripKnownFileExtension preserves reverse-DNS IDs while stripping real file suffixes
+        #expect(AppPathsFetcher.stripKnownFileExtension("com.hnc.Discord") == "com.hnc.Discord")
+        #expect(AppPathsFetcher.stripKnownFileExtension("com.spotify.client") == "com.spotify.client")
+        #expect(AppPathsFetcher.stripKnownFileExtension("com.tinyspeck.slackmacgap") == "com.tinyspeck.slackmacgap")
+        #expect(AppPathsFetcher.stripKnownFileExtension("com.hnc.Discord.plist") == "com.hnc.Discord")
+        #expect(AppPathsFetcher.stripKnownFileExtension("com.hnc.Discord.savedState") == "com.hnc.Discord")
+
+        let discordTokens = AppPathsFetcher.extractBoundaryTokens(from: "com.hnc.Discord")
+        #expect(discordTokens.contains("discord"))
+
+        // 2. End-to-end Strict scan finds Caches/com.hnc.Discord & HTTPStorages/com.hnc.Discord
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-rdns-\(UUID().uuidString)", isDirectory: true)
+        let mockLib = tmpRoot.appendingPathComponent("Library", isDirectory: true)
+        let cachesDir = mockLib.appendingPathComponent("Caches/com.hnc.Discord", isDirectory: true)
+        let httpDir = mockLib.appendingPathComponent("HTTPStorages/com.hnc.Discord", isDirectory: true)
+        let sparkleRoot = mockLib.appendingPathComponent("Caches/org.sparkle-project.Sparkle", isDirectory: true)
+        let sparkleChild = sparkleRoot.appendingPathComponent("com.hnc.Discord", isDirectory: true)
+        try FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: httpDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sparkleChild, withIntermediateDirectories: true)
+        try "x".write(to: cachesDir.appendingPathComponent("cache.dat"), atomically: true, encoding: .utf8)
+        try "x".write(to: httpDir.appendingPathComponent("http.db"), atomically: true, encoding: .utf8)
+        try "x".write(to: sparkleChild.appendingPathComponent("feed.xml"), atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let discord = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Discord.app"),
+            bundleIdentifier: "com.hnc.Discord",
+            appName: "Discord",
+            appVersion: "0.0.320"
+        )
+        var locs = Locations()
+        locs.apps.paths = [cachesDir.deletingLastPathComponent().path, httpDir.deletingLastPathComponent().path, sparkleRoot.path]
+        let fetcher = AppPathsFetcher(
+            appInfo: discord,
+            allApps: [discord],
+            locations: locs,
+            sensitivity: .strict,
+            steamGames: []
+        )
+        let foundPaths = Set(await fetcher.findRelatedFiles().map(\.url.standardizedFileURL.path))
+        #expect(foundPaths.contains(cachesDir.standardizedFileURL.path))
+        #expect(foundPaths.contains(httpDir.standardizedFileURL.path))
+        #expect(foundPaths.contains(sparkleChild.standardizedFileURL.path))
+        #expect(!foundPaths.contains(sparkleRoot.standardizedFileURL.path))
+    }
+
+    @Test("AppScanner extracts Contents/MacOS names for unsigned bundles and parses Homebrew Cask metadata artifacts")
+    func unsignedBundleExecutablesAndCaskMetadataParsing() throws {
+        let tmpApp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-unsigned-\(UUID().uuidString).app", isDirectory: true)
+        let macosDir = tmpApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        try "#!/bin/sh\n".write(to: macosDir.appendingPathComponent("CustomBinaryName"), atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpApp) }
+
+        let ents = AppScanner.extractEntitlements(for: tmpApp.path)
+        #expect(ents.contains("CustomBinaryName"))
+
+        // JSON artifacts parsing
+        let jsonArtifacts: [Any] = [
+            ["app": ["Visual Studio Code.app"]],
+            ["app": ["Inner.app", ["target": "Renamed Tool.app"]]]
+        ]
+        let parsedJSON = AppScanner.extractAppArtifactsFromJSON(jsonArtifacts)
+        #expect(parsedJSON.contains("Visual Studio Code.app"))
+        #expect(parsedJSON.contains("Renamed Tool.app"))
+
+        // Ruby cask parsing
+        let rb = """
+        cask "google-chrome" do
+          app "Google Chrome.app"
+          app "Helper.app", target: "Custom Helper.app"
+        end
+        """
+        let parsedRuby = AppScanner.extractAppArtifactsFromRuby(rb)
+        #expect(parsedRuby.contains("Google Chrome.app"))
+        #expect(parsedRuby.contains("Custom Helper.app"))
+    }
+
+    @Test("OrphanScanner detects Desktop/Sync/Firefox orphans while keeping exact shared roots protected")
+    func orphanScannerExactSkipReverseFix() {
+        let scanner = OrphanScanner(
+            installedApps: [],
+            sensitivity: .strict,
+            utilitiesApps: [],
+            steamGames: [],
+            mdfindAppPaths: []
+        )
+
+        // Real user orphans that used to be hidden by substring skipReverse ("desktop", "sync", "mozilla")
+        #expect(!scanner.shouldSkipCandidate(
+            name: "Notion Desktop",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/Notion Desktop")
+        ))
+        #expect(!scanner.shouldSkipCandidate(
+            name: "Telegram Desktop",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/Telegram Desktop")
+        ))
+        #expect(!scanner.shouldSkipCandidate(
+            name: "Syncthing",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/Syncthing")
+        ))
+        #expect(!scanner.shouldSkipCandidate(
+            name: "org.mozilla.firefox.plist",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Preferences/org.mozilla.firefox.plist")
+        ))
+
+        // Exact shared roots / system names must remain skipped
+        #expect(scanner.shouldSkipCandidate(
+            name: "Google",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/Google")
+        ))
+        #expect(scanner.shouldSkipCandidate(
+            name: "Microsoft",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Application Support/Microsoft")
+        ))
+        #expect(scanner.shouldSkipCandidate(
+            name: "pbs.plist",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Preferences/pbs.plist")
+        ))
+    }
+
+    @Test("ServiceScanner preserves spaces in launchctl list labels and parses non-root launchctl print system")
+    func serviceScannerParsers() {
+        let listOut = """
+        PID\tStatus\tLabel
+        -\t0\tcom.example.My Helper Agent
+        421\t0\tcom.example.daemon
+        """
+        let listEntries = ServiceScanner.parseLaunchctlListEntries(listOut)
+        #expect(listEntries.count == 2)
+        #expect(listEntries[0].label == "com.example.My Helper Agent")
+        #expect(listEntries[0].pid == nil)
+        #expect(listEntries[1].label == "com.example.daemon")
+        #expect(listEntries[1].pid == "421")
+
+        let printSysOut = """
+        system = {
+            type = system
+            services = {
+                       0      - \tcom.docker.vmnetd
+                     512      - \tcom.example.Root Helper
+                       0     78 \tcom.example.failing
+            }
+        }
+        """
+        let sysEntries = ServiceScanner.parseLaunchctlPrintSystemEntries(printSysOut)
+        #expect(sysEntries.count == 3)
+        #expect(sysEntries[0].label == "com.docker.vmnetd")
+        #expect(sysEntries[0].pid == nil)
+        #expect(sysEntries[0].status == "0")
+        #expect(sysEntries[1].label == "com.example.Root Helper")
+        #expect(sysEntries[1].pid == "512")
+        #expect(sysEntries[2].label == "com.example.failing")
+        #expect(sysEntries[2].status == "78")
+    }
+
+    @Test("PluginScanner discovers nested vendor Audio plugins and Fonts while rejecting arbitrary non-plugin dirs")
+    func pluginScannerRecursiveVendorFolders() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-plugins-\(UUID().uuidString)", isDirectory: true)
+        let vst3Vendor = tmpRoot.appendingPathComponent("VST3/FabFilter/Pro-Q 3.vst3", isDirectory: true)
+        let fontVendor = tmpRoot.appendingPathComponent("Fonts/JetBrainsMono", isDirectory: true)
+        let ctxDir = tmpRoot.appendingPathComponent("Contextual/RandomFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: vst3Vendor, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fontVendor, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ctxDir, withIntermediateDirectories: true)
+        let fontFile = fontVendor.appendingPathComponent("JetBrainsMono-Regular.ttf")
+        try "font".write(to: fontFile, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        var locs = Locations()
+        locs.plugins.subcategories = [
+            "Audio": [tmpRoot.appendingPathComponent("VST3").path],
+            "Fonts": [tmpRoot.appendingPathComponent("Fonts").path],
+            "Contextual Menu": [tmpRoot.appendingPathComponent("Contextual").path]
+        ]
+
+        let scanned = await PluginScanner.scan(locations: locs)
+        let names = Set(scanned.map(\.name))
+        #expect(names.contains("Pro-Q 3.vst3"))
+        #expect(names.contains("JetBrainsMono-Regular.ttf"))
+        #expect(!names.contains("RandomFolder"))
+    }
+
+    @Test("DevScanner.resolvePipExecutable prefers active VIRTUAL_ENV and user PATH over /usr/bin")
+    func devScannerPipResolutionPriority() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-venv-\(UUID().uuidString)", isDirectory: true)
+        let venvBin = tmpRoot.appendingPathComponent("venv/bin", isDirectory: true)
+        let fakePip = venvBin.appendingPathComponent("pip3")
+        try FileManager.default.createDirectory(at: venvBin, withIntermediateDirectories: true)
+        try "#!/bin/sh\nexit 0\n".write(to: fakePip, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakePip.path)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let resolved = DevScanner.resolvePipExecutable(environment: [
+            "VIRTUAL_ENV": tmpRoot.appendingPathComponent("venv").path,
+            "PATH": "/usr/bin:/bin"
+        ])
+        #expect(resolved?.executable == fakePip.path)
+    }
+
+    @Test("DevScanner uses JetBrains wildcards, env-variable cache overrides with fallbacks, and expanded IDE workspace targets")
+    func devScannerEnvOverridesJetBrainsAndWorkspaces() async throws {
+        // 1. Default templates include JetBrains wildcards and standard defaults
+        let defaults = DevScanner.resolvedTemplates(environment: [:])
+        let jb = defaults.first(where: { $0.name == "JetBrains" })?.items.map(\.path) ?? []
+        #expect(jb.contains("~/Library/Caches/JetBrains/*/"))
+        #expect(jb.contains("~/Library/Application Support/JetBrains/*/"))
+
+        let defaultPaths = Set(defaults.flatMap { $0.items.map(\.path) })
+        #expect(defaultPaths.contains("~/.cargo/registry/"))
+        #expect(defaultPaths.contains("~/go/pkg/mod/"))
+        #expect(defaultPaths.contains("~/.gradle/caches/"))
+        #expect(defaultPaths.contains("~/.npm/"))
+        #expect(defaultPaths.contains("~/Library/pnpm/store"))
+        #expect(defaultPaths.contains("~/.cache/uv/"))
+        #expect(defaultPaths.contains("~/Library/Caches/pip/"))
+        #expect(defaultPaths.contains("~/.pub-cache/"))
+
+        // 2. Custom env variables override default cache paths
+        let customEnv: [String: String] = [
+            "CARGO_HOME": "/tmp/custom-cargo",
+            "GOPATH": "/tmp/custom-go",
+            "GOMODCACHE": "/tmp/custom-gomod",
+            "GRADLE_USER_HOME": "/tmp/custom-gradle",
+            "NPM_CONFIG_CACHE": "/tmp/custom-npm",
+            "PNPM_HOME": "/tmp/custom-pnpm",
+            "UV_CACHE_DIR": "/tmp/custom-uv",
+            "PIP_CACHE_DIR": "/tmp/custom-pip",
+            "PUB_CACHE": "/tmp/custom-pub",
+            "XDG_CACHE_HOME": "/tmp/custom-xdg"
+        ]
+        let overridden = Set(DevScanner.resolvedTemplates(environment: customEnv).flatMap { $0.items.map(\.path) })
+        #expect(overridden.contains("/tmp/custom-cargo/registry/"))
+        #expect(overridden.contains("/tmp/custom-gomod/"))
+        #expect(overridden.contains("/tmp/custom-go/bin/"))
+        #expect(overridden.contains("/tmp/custom-gradle/caches/"))
+        #expect(overridden.contains("/tmp/custom-npm/"))
+        #expect(overridden.contains("/tmp/custom-pnpm/store"))
+        #expect(overridden.contains("/tmp/custom-uv/"))
+        #expect(overridden.contains("/tmp/custom-pip/"))
+        #expect(overridden.contains("/tmp/custom-pub/"))
+        #expect(overridden.contains("/tmp/custom-xdg/nix/"))
+        #expect(overridden.contains("/tmp/custom-xdg/yarn/"))
+
+        // 3. Expanded IDE workspace targets
+        let ideNames = Set(DevScanner.workspaceStorageTargets.map(\.ide))
+        for expected in ["VS Code", "VS Code Insiders", "VSCodium", "Cursor", "Windsurf", "Positron", "Antigravity"] {
+            #expect(ideNames.contains(expected))
+        }
+
+        // End-to-end orphaned workspace detection
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-ws-\(UUID().uuidString)", isDirectory: true)
+        let wsHash = tmpRoot.appendingPathComponent("antigravity-ws/abc123", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsHash, withIntermediateDirectories: true)
+        let missingProject = tmpRoot.appendingPathComponent("deleted-project").path
+        let wsJSON = #"{"folder": "file://\#(missingProject)"}"#
+        try wsJSON.write(to: wsHash.appendingPathComponent("workspace.json"), atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let found = await DevScanner.scanOrphanedWorkspaces(targets: [
+            (ide: "Antigravity", path: tmpRoot.appendingPathComponent("antigravity-ws").path)
+        ])
+        #expect(found.count == 1)
+        #expect(found[0].ideName == "Antigravity")
+        #expect(found[0].missingFolderPath == missingProject)
+    }
+
+    @Test("OrphanScanner safely handles Group Containers (TeamID, application-groups, group.*, and *.apple.*) with matchReason")
+    func orphanScannerGroupContainersAndMatchReason() {
+        #expect(OrphanScanner.splitTeamIdPrefix("AB12CD34EF.com.vendor.app")?.teamId == "AB12CD34EF")
+        #expect(OrphanScanner.splitTeamIdPrefix("ab12cd34ef.com.vendor.app") == nil) // lowercase not valid TeamID
+        #expect(OrphanScanner.splitTeamIdPrefix("group.com.vendor.app") == nil)
+
+        let installedApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/KeepApp.app"),
+            bundleIdentifier: "com.keepvendor.keepapp",
+            appName: "KeepApp",
+            appVersion: "1.0",
+            entitlements: ["ZZ99YY88XX.shared.suite", "group.com.keepvendor.suite"],
+            teamIdentifier: "TM11AA22BB"
+        )
+        let scanner = OrphanScanner(
+            installedApps: [installedApp],
+            sensitivity: .strict,
+            utilitiesApps: [],
+            steamGames: [],
+            mdfindAppPaths: []
+        )
+
+        func gcURL(_ name: String) -> URL {
+            URL(fileURLWithPath: "\(homePath)/Library/Group Containers/\(name)")
+        }
+
+        // 1. Apple & systemgroup containers must ALWAYS be skipped
+        #expect(scanner.orphanMatchReason(name: "group.com.apple.notes", url: gcURL("group.com.apple.notes")) == nil)
+        #expect(scanner.orphanMatchReason(name: "AB12CD34EF.com.apple.something", url: gcURL("AB12CD34EF.com.apple.something")) == nil)
+        #expect(scanner.orphanMatchReason(name: "systemgroup.com.apple.shared", url: gcURL("systemgroup.com.apple.shared")) == nil)
+
+        // 2. Matching installed TeamID or application-groups entitlement must be skipped
+        #expect(scanner.orphanMatchReason(name: "TM11AA22BB.com.keepvendor.other", url: gcURL("TM11AA22BB.com.keepvendor.other")) == nil)
+        #expect(scanner.orphanMatchReason(name: "ZZ99YY88XX.shared.suite", url: gcURL("ZZ99YY88XX.shared.suite")) == nil)
+        #expect(scanner.orphanMatchReason(name: "group.com.keepvendor.suite", url: gcURL("group.com.keepvendor.suite")) == nil)
+
+        // 3. Non-TeamID `group.*` belonging to an installed app (via bundle ID remainder) must be skipped
+        #expect(scanner.orphanMatchReason(name: "group.com.keepvendor.keepapp", url: gcURL("group.com.keepvendor.keepapp")) == nil)
+
+        // 4. Truly orphaned TeamID and `group.*` containers are flagged with clear matchReason
+        #expect(scanner.orphanMatchReason(name: "QQ00WW11EE.com.removedvendor.ghost", url: gcURL("QQ00WW11EE.com.removedvendor.ghost")) == "unmatched TeamID")
+        #expect(scanner.orphanMatchReason(name: "group.com.removedvendor.ghost", url: gcURL("group.com.removedvendor.ghost")) == "unmatched group")
+    }
+
+    @Test("AppPathsFetcher populates matchReason and ServiceScanner parses launchctl print-disabled & LoginItem state")
+    func appPathsMatchReasonAndServiceDisabledParsing() async throws {
+        // 1. AppPathsFetcher matchReason
+        let demo = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/ReasonDemo.app"),
+            bundleIdentifier: "com.example.reasondemo",
+            appName: "ReasonDemo",
+            appVersion: "1.0",
+            entitlements: ["group.example.reasondemo.shared"]
+        )
+        let fetcher = AppPathsFetcher(appInfo: demo, allApps: [demo], sensitivity: .strict, steamGames: [])
+        #expect(fetcher.matchReasonForApp(
+            normalizedItemName: "comexamplereasondemo",
+            scannedItemURL: URL(fileURLWithPath: "\(homePath)/Library/Caches/com.example.reasondemo")
+        ) == "bundle ID")
+        #expect(fetcher.matchReasonForApp(
+            normalizedItemName: "groupexamplereasondemoshared",
+            scannedItemURL: URL(fileURLWithPath: "\(homePath)/Library/Group Containers/group.example.reasondemo.shared")
+        ) == "entitlement")
+        #expect(fetcher.matchReasonForApp(
+            normalizedItemName: "reasondemo",
+            scannedItemURL: URL(fileURLWithPath: "\(homePath)/Library/Application Support/ReasonDemo")
+        ) == "name")
+
+        // 2. ServiceScanner print-disabled parsing (modern `disabled`/`enabled` & legacy `true`/`false`)
+        let disabledOut = """
+        disabled services = {
+            "com.example.disabledNew" => disabled
+            "com.example.enabledNew" => enabled
+            "com.example.disabledLegacy" => true
+            "com.example.enabledLegacy" => false
+        }
+        """
+        let disabledSet = ServiceScanner.parseLaunchctlDisabledLabels(disabledOut)
+        #expect(disabledSet.contains("com.example.disabledNew"))
+        #expect(disabledSet.contains("com.example.disabledLegacy"))
+        #expect(!disabledSet.contains("com.example.enabledNew"))
+        #expect(!disabledSet.contains("com.example.enabledLegacy"))
+
+        // 3. LaunchServiceItem DISABLED and LoginItem properties
+        let disabledItem = LaunchServiceItem(
+            label: "com.example.disabledNew",
+            path: "\(homePath)/Library/LaunchAgents/com.example.disabledNew.plist",
+            domain: "user",
+            status: "Disabled",
+            pid: nil,
+            type: .agent,
+            bundlePath: nil
+        )
+        #expect(disabledItem.loadState == .disabled)
+        #expect(disabledItem.isDisabled)
+        #expect(disabledItem.statusSummary == "DISABLED")
+
+        let loginItem = LaunchServiceItem(
+            label: "com.example.helper.login",
+            path: "/Applications/Demo.app/Contents/Library/LoginItems/DemoLoginHelper.app",
+            domain: "user",
+            status: "Not Loaded",
+            pid: nil,
+            type: .loginItem,
+            bundlePath: "/Applications/Demo.app"
+        )
+        #expect(loginItem.isInsideAppBundle)
+        #expect(!loginItem.canRemove)
+        #expect(loginItem.type == .loginItem)
+    }
+
+    @Test("SystemInventoryCache preserves system caches across invalidation, guards against cancelled writes, and PKGManager checks Apple + third-party BOMs sequentially")
+    func systemInventoryCacheAndSequentialBOMCheck() async {
+        // 1. Invalidation preserves system-immutable caches and clears user-mutable ones
+        let cache = SystemInventoryCache()
+        await cache.seedTestEntries()
+        await cache.invalidateUserInventory()
+
+        let snap = await cache.inspectTestEntries()
+        #expect(snap.hasSystemNames == true)
+        #expect(snap.hasAppleBOM == true)
+        #expect(snap.hasSteam == false)
+        #expect(snap.hasMDfind == false)
+        #expect(snap.hasCLI == false)
+        #expect(snap.hasThirdPartyBOM == false)
+
+        // 2. Cancelled task must not poison the cache
+        let freshCache = SystemInventoryCache()
+        let cancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = await freshCache.systemNames()
+        }
+        await cancelledTask.value
+        let afterCancel = await freshCache.inspectTestEntries()
+        #expect(afterCancel.hasSystemNames == false)
+
+        // 3. Sequential Apple (flat Set) + third-party BOM filtering without merging dictionaries
+        let appleBOM: Set<String> = [
+            PKGManager.canonicalBOMPathKey("/usr/local/lib/apple-shared.dylib")
+        ]
+        let thirdPartyBOM: [String: Set<String>] = [
+            PKGManager.canonicalBOMPathKey("/usr/local/lib/vendor-shared.dylib"): ["com.other.pkg"],
+            PKGManager.canonicalBOMPathKey("/usr/local/lib/target-only.dylib"): ["com.target.pkg"]
+        ]
+        let (unshared, skipped) = PKGManager.filterUnsharedFiles(
+            [
+                "/usr/local/lib/apple-shared.dylib",
+                "/usr/local/lib/vendor-shared.dylib",
+                "/usr/local/lib/target-only.dylib",
+                "/usr/local/bin/fresh-tool"
+            ],
+            excludingPackageId: "com.target.pkg",
+            sharedBOMIndex: thirdPartyBOM,
+            appleBOMPaths: appleBOM
+        )
+        #expect(skipped == 2)
+        #expect(unshared == ["/usr/local/lib/target-only.dylib", "/usr/local/bin/fresh-tool"])
+
+        // 4. Volume-keyed BOM cache separation
+        let volCache = SystemInventoryCache()
+        await volCache.seedVolumeTestEntries()
+        let rootIdx = await volCache.appleBOMIndex(volume: "/")
+        let extIdx = await volCache.appleBOMIndex(volume: "/Volumes/Other")
+        #expect(rootIdx.contains("/root/only"))
+        #expect(extIdx.contains("/ext/only"))
+        #expect(!rootIdx.contains("/ext/only"))
+    }
+
+    @Test("Stage B optimizations: formatBytes, fts totalSizeOnDisk, pearFormat ASCII fast-path, and brew search parsing")
+    func stageBOptimizations() throws {
+        // 1. Pure Swift formatBytes (base 1000)
+        #expect(formatBytes(-5) == "0 B")
+        #expect(formatBytes(0) == "0 B")
+        #expect(formatBytes(512) == "512 B")
+        #expect(formatBytes(1_000) == "1 KB")
+        #expect(formatBytes(65_536) == "66 KB")
+        #expect(formatBytes(1_500_000) == "1.5 MB")
+        #expect(formatBytes(2_000_000) == "2 MB")
+        #expect(formatBytes(2_350_000_000) == "2.35 GB")
+        #expect(formatBytes(1_050_000_000) == "1.05 GB")
+        #expect(formatBytes(1_250_000_000_000) == "1.25 TB")
+
+        // 2. POSIX fts_open totalSizeOnDisk: nested files + hardlinks + non-followed symlink loop
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-fts-\(UUID().uuidString)", isDirectory: true)
+        let subDir = tmpRoot.appendingPathComponent("sub/deep", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let f1 = tmpRoot.appendingPathComponent("a.bin")
+        let f2 = subDir.appendingPathComponent("b.bin")
+        let hl = subDir.appendingPathComponent("a-hardlink.bin")
+        let loopSym = subDir.appendingPathComponent("loop-to-root")
+        try Data(repeating: 0x11, count: 16_384).write(to: f1)
+        try Data(repeating: 0x22, count: 32_768).write(to: f2)
+        #expect(link(f1.path, hl.path) == 0)
+        try FileManager.default.createSymbolicLink(atPath: loopSym.path, withDestinationPath: tmpRoot.path)
+
+        let f1Size = totalSizeOnDisk(for: f1)
+        let f2Size = totalSizeOnDisk(for: f2)
+        let treeSize = totalSizeOnDisk(for: tmpRoot)
+        #expect(f1Size >= 16_384)
+        #expect(f2Size >= 32_768)
+        // Hardlink must not double-count f1, and symlink loop must not recurse
+        #expect(treeSize >= f1Size + f2Size)
+        #expect(treeSize < f1Size * 2 + f2Size)
+
+        // 3. pearFormat ASCII fast-path and Unicode fallback
+        #expect("com.hnc.Discord-Beta_2".pearFormat() == "comhncdiscordbeta2")
+        #expect("Привет-Мир 123".pearFormat() == "приветмир123")
+        #expect("---".pearFormat() == "---")
+
+        // 4. Single-process Homebrew catalog output parser
+        let pipedMixed = "gojq\njq\n\nfirefox\nfirefox@beta\n"
+        let mixed = HomebrewService.parseSearchCatalogOutput(pipedMixed, installedNames: ["formula:jq"])
+        #expect(mixed.count == 4)
+        #expect(mixed[0].name == "gojq" && !mixed[0].isCask && !mixed[0].isInstalled)
+        #expect(mixed[1].name == "jq" && !mixed[1].isCask && mixed[1].isInstalled)
+        #expect(mixed[2].name == "firefox" && mixed[2].isCask)
+        #expect(mixed[3].name == "firefox@beta" && mixed[3].isCask)
+
+        let pipedSingleCask = "1password\n1password-cli\n"
+        let singleCask = HomebrewService.parseSearchCatalogOutput(
+            pipedSingleCask,
+            installedNames: [],
+            knownCaskNames: ["1password", "1password-cli"]
+        )
+        #expect(singleCask.count == 2)
+        #expect(singleCask.allSatisfy { $0.isCask })
+    }
+
+    @Test("Stage A regression: CRITICAL-01 bundle detection, wide-char ScreenBuffer cleanup, SudoRunner env hardening")
+    func stageARegressions() {
+        // [CRITICAL-01] Only cache/log selection must NOT count as removing the .app bundle
+        let cacheOnly: [AppRelatedFile] = [
+            AppRelatedFile(url: URL(fileURLWithPath: "\(homePath)/Library/Caches/com.example.demo"), category: .caches, size: 1024),
+            AppRelatedFile(url: URL(fileURLWithPath: "\(homePath)/Library/Logs/Demo"), category: .logs, size: 512)
+        ]
+        #expect(!containsApplicationBundle(cacheOnly))
+
+        let withBundle = cacheOnly + [
+            AppRelatedFile(url: URL(fileURLWithPath: "/Applications/Demo.app"), category: .application, size: 4096)
+        ]
+        #expect(containsApplicationBundle(withBundle))
+
+        // [HIGH-05] ScreenBuffer wide-character overwrite cleanup & expanded emoji widths
+        let buf = ScreenBuffer(width: 10, height: 1)
+        buf.write(x: 0, y: 0, text: "🔒abc")
+        #expect(buf.cells[0].text == "🔒")
+        #expect(buf.cells[1].isContinuation == true)
+        // Overwrite left half of 🔒 with 1-col char -> right continuation cell must be cleared
+        buf.write(x: 0, y: 0, text: "X")
+        #expect(buf.cells[0].text == "X")
+        #expect(buf.cells[1].isContinuation == false)
+        #expect(buf.cells[1].text == " ")
+        // Write 🔒 again and overwrite right continuation cell -> left half must be cleared
+        buf.write(x: 0, y: 0, text: "🔒")
+        buf.write(x: 1, y: 0, text: "Y")
+        #expect(buf.cells[0].text == " ")
+        #expect(buf.cells[1].text == "Y")
+        #expect(buf.cells[1].isContinuation == false)
+
+        for wideEmoji: Character in ["✅", "❌", "✨", "⭐", "⌚", "🔒"] {
+            #expect(ScreenBuffer.displayWidth(of: wideEmoji) == 2)
+        }
+
+        // [MED-02] SudoRunner.safeSystemEnvironment strips dangerous keys & pins PATH
+        let safeEnv = SudoRunner.safeSystemEnvironment
+        #expect(safeEnv["PATH"] == ProcessRunner.systemPath)
+        #expect(safeEnv["SUDO_ASKPASS"] == nil)
+        #expect(safeEnv["ENV"] == nil)
+        #expect(safeEnv["BASH_ENV"] == nil)
+        #expect(safeEnv["IFS"] == nil)
+        #expect(!safeEnv.keys.contains { $0.hasPrefix("DYLD_") })
+
+        // [LOW-01] darwinCacheAndTempDirs returns absolute non-empty directories
+        let dirs = darwinCacheAndTempDirs()
+        #expect(dirs.cacheDir.hasPrefix("/"))
+        #expect(dirs.tempDir.hasPrefix("/"))
+    }
+}
+
+private extension SystemInventoryCache {
+    func seedTestEntries() {
+        systemNamesCache = ["finder"]
+        appleBOMIndexCache["/"] = ["/usr/bin/true"]
+        steamGamesCache = []
+        mdfindAppPathsCache = ["/Applications/Demo.app"]
+        cliIndexCache = InstalledCLIIndex(exactNames: ["git"], longFormattedNames: [])
+        thirdPartyBOMIndexCache["/"] = ["/usr/local/bin/demo": ["com.example.demo"]]
+    }
+
+    func seedVolumeTestEntries() {
+        appleBOMIndexCache["/"] = ["/root/only"]
+        appleBOMIndexCache["/Volumes/Other"] = ["/ext/only"]
+    }
+
+    func inspectTestEntries() -> (
+        hasSystemNames: Bool,
+        hasAppleBOM: Bool,
+        hasSteam: Bool,
+        hasMDfind: Bool,
+        hasCLI: Bool,
+        hasThirdPartyBOM: Bool
+    ) {
+        (
+            systemNamesCache != nil,
+            !appleBOMIndexCache.isEmpty,
+            steamGamesCache != nil,
+            mdfindAppPathsCache != nil,
+            cliIndexCache != nil,
+            !thirdPartyBOMIndexCache.isEmpty
+        )
     }
 }

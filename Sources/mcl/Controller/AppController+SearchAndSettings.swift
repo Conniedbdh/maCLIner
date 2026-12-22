@@ -6,7 +6,7 @@ extension AppController {
     func handleSearchFilterInput(_ key: KeyEvent) {
         let viewportH = listGeometry(for: terminal.currentSize().height).height
         switch key {
-        case .escape:
+        case .escape, .ctrlC:
             state.resetFilter()
             state.currentCursor = 0
             state.currentScroll = 0
@@ -53,7 +53,7 @@ extension AppController {
 
     func handleInlineInput(_ key: KeyEvent, mode: InlineInputPurpose) async {
         switch key {
-        case .escape:
+        case .escape, .ctrlC:
             state.activeInput = nil
             state.inputDraft = ""
         case .enter:
@@ -104,6 +104,8 @@ extension AppController {
                     state.setStatus("App folder already configured: \(sanitizeDisplayName(displayPath))")
                 } else {
                     state.appsLoaded = false
+                    state.orphansLoaded = false
+                    state.servicesLoaded = false
                     state.setStatus("Added app folder: \(sanitizeDisplayName(displayPath))")
                 }
             }
@@ -122,7 +124,7 @@ extension AppController {
 
     func handleHelpKey(_ key: KeyEvent) {
         switch key {
-        case .escape, .char("h"), .char("H"), .char("q"), .char("Q"):
+        case .escape, .ctrlC, .char("h"), .char("H"), .char("q"), .char("Q"):
             state.showHelp = false
         default:
             break
@@ -131,8 +133,9 @@ extension AppController {
 
     func handleSettingsKey(_ key: KeyEvent) {
         switch key {
-        case .escape, .char("s"), .char("S"), .char("q"), .char("Q"):
+        case .escape, .ctrlC, .char("s"), .char("S"), .char("q"), .char("Q"):
             state.showSettings = false
+            triggerLoadForCurrentTab(force: false)
         case .up, .char("k"):
             state.settingsCursor = max(0, state.settingsCursor - 1)
         case .down, .char("j"):
@@ -141,11 +144,17 @@ extension AppController {
             switch state.settingsCursor {
             case 0:
                 ConfigStore.shared.update { $0.searchSensitivity = $0.searchSensitivity.next() }
-                state.devLoaded = false
+                state.resetDevLoaded()
                 state.orphansLoaded = false
+                if let activeApp = state.activeAppDetail {
+                    startAppDetailScan(for: activeApp)
+                }
                 state.setStatus("Sensitivity set to \(ConfigStore.shared.current.searchSensitivity.displayName)")
             case 1:
                 ConfigStore.shared.update { $0.searchTextContent.toggle() }
+                if let activeApp = state.activeAppDetail {
+                    startAppDetailScan(for: activeApp)
+                }
             case 2:
                 ConfigStore.shared.update { $0.brewCleanupOnAppUninstall.toggle() }
             case 3:
@@ -169,6 +178,8 @@ extension AppController {
                         }
                     }
                     self.state.appsLoaded = false
+                    self.state.orphansLoaded = false
+                    self.state.servicesLoaded = false
                     self.state.setStatus("Removed app folder: \(sanitizeDisplayName(lastFolder))")
                 }
             }

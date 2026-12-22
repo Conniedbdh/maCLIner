@@ -201,26 +201,34 @@ public enum SearchConditions {
         "clouddocs", "diskimages", "dock", "facetime", "fileprovider", "instruments",
         "knowledge", "mobilesync", "syncservices", "homeenergyd", "icloud", "icdd",
         "networkserviceproxy", "familycircle", "geoservices", "installation", "passkit",
-        "sharedimagecache", "desktop", "mbuseragent", "swiftpm", "baseband", "coresimulator",
+        "sharedimagecache", "mbuseragent", "swiftpm", "baseband", "coresimulator",
         "photoslegacyupgrade", "photosupgrade", "siritts", "ipod", "globalpreferences",
         "apmanalytics", "apmexperiment", "avatarcache", "byhost", "contextstoreagent",
-        "mobilemeaccounts", "mobiledocuments", "mobile", "intentbuilderc", "loginwindow",
+        "mobilemeaccounts", "mobiledocuments", "intentbuilderc", "loginwindow",
         "momc", "replayd", "sharedfilelistd", "clang", "audiocomponent", "csexattrcryptoservice",
         "livetranscriptionagent", "sandboxhelper", "statuskitagent", "betaenrollmentd",
         "contentlinkingd", "diagnosticextensionsd", "gamed", "heard", "homed", "itunescloudd",
-        "lldb", "mds", "mediaanalysisd", "metrickitd", "mobiletimerd", "proactived",
+        "lldb", "mediaanalysisd", "metrickitd", "mobiletimerd", "proactived",
         "ptpcamerad", "studentd", "talagent", "watchlistd", "apptranslocation", "xcrun",
-        "ds_store", "caches", "crashreporter", "trash", "pearcleaner", "maccliner", "mcl",
-        "amsdatamigratortool", "arfilecache", "assistant", "chromium", "cloudkit", "webkit",
-        "databases", "diagnostic", "cache", "gamekit", "homebrew", "logi", "microsoft",
-        "mozilla", "sync", "google", "sentinel", "hexnode", "sentry", "tvappservices",
-        "reminders", "pbs", "notarytool", "differentialprivacy", "storeassetd", "webpush",
-        "storedownloadd", "fsck", "crash", "python", "discrecording", "photossearch",
+        "crashreporter", "pearcleaner", "maccliner",
+        "amsdatamigratortool", "arfilecache", "chromium", "cloudkit", "webkit",
+        "diagnostic", "gamekit", "homebrew", "sentinel", "hexnode", "sentry", "tvappservices",
+        "reminders", "notarytool", "differentialprivacy", "storeassetd", "webpush",
+        "storedownloadd", "fsck", "discrecording", "photossearch",
         "pylint", "jamf", "scopedbookmarkagent", "anonymous", "identifier", "isolated",
         "nobackup", "privacypreservingmeasurement", "symbols", "stickersd", "privatecloudcomputed",
-        "tipsd", "controlcenter", "contactsd", "staticcheck", "index", "segment", "sparkle",
+        "tipsd", "controlcenter", "contactsd", "staticcheck", "segment", "sparkle",
         "summaryevents", "launchdarkly", "identityservicesd", "embeddedbinaryvalidationutility",
-        "comalienator88", "comconniedbdh", "aaprofilepicture", "minilauncher", "jna",
-        "automator", "locationaccessstored", "spotlight", "cef"
+        "comalienator88", "comconniedbdh", "aaprofilepicture", "minilauncher",
+        "locationaccessstored"
+    ]
+
+    /// Short or generic tokens matched ONLY against exact normalized stems (never substring `.contains()`),
+    /// so shared roots like `Google`/`Microsoft`/`Caches` stay protected without hiding real orphans like
+    /// `Docker Desktop`, `Telegram Desktop`, `Syncthing`, `Resilio Sync`, or uninstalled Firefox/Teams plists.
+    public static let skipReverseExact: Set<String> = [
+        "dsstore", "caches", "cache", "trash", "mcl", "cef", "jna", "pbs", "mds",
+        "desktop", "mobile", "sync", "index", "crash", "databases", "assistant",
+        "automator", "spotlight", "python", "google", "microsoft", "mozilla", "logi"
     ]
 }

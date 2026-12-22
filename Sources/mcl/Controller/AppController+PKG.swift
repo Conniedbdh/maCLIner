@@ -3,13 +3,23 @@ import MclCore
 import MclTUI
 
 extension AppController {
-    func loadPkgs(force: Bool) async {
-        guard !state.pkgsLoading else { return }
+    func startPkgsLoad(force: Bool) {
+        if state.pkgsLoading && !force { return }
         state.pkgsLoading = true
-        state.pkgs = await PKGManager.listPackages()
-        state.pkgsLoaded = true
-        state.pkgsLoading = false
-        clampCursor(for: .pkgs, count: state.activeTab == .pkgs ? currentVisibleRowCount() : state.pkgs.count)
+        scans.run(.pkgs) { [weak self] isCurrent in
+            if force { await SystemInventoryCache.shared.invalidateUserInventory() }
+            let scanned = await PKGManager.listPackages()
+            guard let self, isCurrent() else { return }
+            self.state.pkgs = scanned
+            self.state.pkgsLoaded = true
+            self.state.pkgsLoading = false
+            self.clampCursor(for: .pkgs, count: self.state.activeTab == .pkgs ? self.currentVisibleRowCount() : self.state.pkgs.count)
+        }
+    }
+
+    func loadPkgs(force: Bool) async {
+        startPkgsLoad(force: force)
+        await scans.wait(.pkgs)
     }
 
     func handlePkgsKey(_ key: KeyEvent) {
@@ -30,6 +40,7 @@ extension AppController {
                     self.redrawIfNeeded()
                     self.state.setStatus(res.success ? "Forgot \(safeName)" : (res.error ?? "Forget failed"), isError: !res.success)
                     if res.success {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
                         self.state.pkgs.removeAll { $0.packageId == pkg.packageId }
                         self.clampCursor(for: .pkgs, count: self.currentVisibleRowCount())
                     }
@@ -43,9 +54,9 @@ extension AppController {
         if state.activePkgDetail != nil {
             let list = state.pkgBomFiles
             guard list.indices.contains(cur) else { return }
-            let path = list[cur]
-            if !TrashManager.shared.isSafeToDelete(path) { state.setStatus("Protected path", isError: true); return }
-            toggleSet(&state.pkgBomSelectedPaths, id: path)
+            let entry = list[cur]
+            if entry.isProtected { state.setStatus("Protected path", isError: true); return }
+            toggleSet(&state.pkgBomSelectedPaths, id: entry.path)
         } else {
             let list = state.pkgs
             guard let idx = state.resolvedSourceIndex(forScreenRow: cur),
@@ -58,8 +69,38 @@ extension AppController {
 
     func togglePkgsSelectAll() {
         if state.activePkgDetail != nil {
-            let safe = Set(state.pkgBomFiles.filter { TrashManager.shared.isSafeToDelete($0) })
+            let safe = Set(state.pkgBomFiles.filter { !$0.isProtected }.map(\.path))
             state.pkgBomSelectedPaths = state.pkgBomSelectedPaths == safe ? [] : safe
+        } else {
+            let visible = state.filteredIndices.map { state.pkgs[$0] }
+            let safeIds = Set(visible.filter { !$0.isProtected }.map(\.id))
+            if !safeIds.isEmpty && safeIds.isSubset(of: state.selectedPkgIds) {
+                state.selectedPkgIds.subtract(safeIds)
+            } else {
+                state.selectedPkgIds.formUnion(safeIds)
+            }
+        }
+    }
+
+    func startPkgBomScan(for pkg: PKGInfo) {
+        state.pkgBomLoading = true
+        scans.run(.pkgBom) { [weak self] isCurrent in
+            let files = await PKGManager.loadBOMFiles(for: pkg)
+            guard isCurrent() else { return }
+            let entries: [PKGBomEntry] = await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                return files.compactMap { path in
+                    guard !Task.isCancelled, fm.fileExists(atPath: path) || isSymlinkAtPath(path) else { return nil }
+                    let safe = TrashManager.shared.isSafeToDelete(path)
+                    return PKGBomEntry(path: path, isProtected: !safe, isSelfProtected: !safe && SelfProtection.shared.isProtectedPath(path))
+                }
+            }.value
+            guard let self, isCurrent(), self.state.activePkgDetail?.id == pkg.id else { return }
+            self.state.pkgBomFiles = entries
+            self.state.pkgBomSelectedPaths = Set(entries.filter { !$0.isProtected }.map(\.path))
+            self.state.pkgBomLoading = false
+            self.state.pkgBomCursor = entries.isEmpty ? 0 : min(self.state.pkgBomCursor, entries.count - 1)
+            if entries.isEmpty { self.state.pkgBomScroll = 0 }
         }
     }
 
@@ -78,28 +119,35 @@ extension AppController {
         state.pkgBomSelectedPaths = []
         state.pkgBomCursor = 0
         state.pkgBomScroll = 0
-        state.pkgBomLoading = true
-        Task {
-            let files = await PKGManager.loadBOMFiles(for: pkg)
-            guard self.state.activePkgDetail?.id == pkg.id else { return }
-            let existing = files.filter { FileManager.default.fileExists(atPath: $0) }
-            self.state.pkgBomFiles = existing
-            self.state.pkgBomSelectedPaths = Set(existing.filter { TrashManager.shared.isSafeToDelete($0) })
-            self.state.pkgBomLoading = false
-        }
+        startPkgBomScan(for: pkg)
     }
 
     func handlePkgsDeleteAction() async {
         if let pkg = state.activePkgDetail {
             let files = Array(state.pkgBomSelectedPaths)
-            requestConfirm(message: "Move \(files.count) file(s) + PKG receipt '\(pkg.displayName)' to Trash? [y/n]") { [weak self] in
+            let safeName = sanitizeDisplayName(pkg.displayName)
+            let promptMsg = files.isEmpty
+                ? "Forget PKG receipt '\(safeName)' (move to Trash)? [y/n]"
+                : "Move \(files.count) file(s) + PKG receipt '\(safeName)' to Trash? [y/n]"
+            requestConfirm(message: promptMsg) { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Uninstalling PKG \(pkg.displayName)...") {
-                    let res = await PKGManager.uninstallPackage(pkg, selectedFiles: files)
+                await self.runBusy(files.isEmpty ? "Forgetting \(safeName)..." : "Uninstalling PKG \(safeName)...") {
+                    let res = files.isEmpty
+                        ? await PKGManager.forgetPackage(pkg)
+                        : await PKGManager.uninstallPackage(pkg, selectedFiles: files)
                     self.redrawIfNeeded()
-                    self.state.setStatus(res.success ? "Uninstalled \(pkg.displayName) (\(res.trashedCount) items to Trash) ✓" : (res.error ?? "Uninstall failed"), isError: !res.success)
+                    let okMsg = files.isEmpty
+                        ? "Forgot \(safeName) ✓"
+                        : "Uninstalled \(safeName) (\(res.trashedCount) items to Trash) ✓"
+                    self.state.setStatus(res.success ? okMsg : (res.error ?? "Uninstall failed"), isError: !res.success)
                     if res.success {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
                         self.state.pkgs.removeAll { $0.packageId == pkg.packageId }
+                        if !files.isEmpty {
+                            self.state.appsLoaded = false
+                            self.state.orphansLoaded = false
+                            self.state.servicesLoaded = false
+                        }
                         self.exitDrillDown()
                         self.clampCursor(for: .pkgs, count: self.currentVisibleRowCount())
                     }
@@ -116,7 +164,10 @@ extension AppController {
                 var totalFiles = 0
                 for pkg in targets {
                     let bom = await PKGManager.loadBOMFiles(for: pkg)
-                    let existing = bom.filter { FileManager.default.fileExists(atPath: $0) && TrashManager.shared.isSafeToDelete($0) }
+                    let existing: [String] = await Task.detached(priority: .userInitiated) {
+                        let fm = FileManager.default
+                        return bom.filter { (fm.fileExists(atPath: $0) || isSymlinkAtPath($0)) && TrashManager.shared.isSafeToDelete($0) }
+                    }.value
                     totalFiles += existing.count
                     pkgFiles.append((pkg, existing))
                 }
@@ -144,6 +195,10 @@ extension AppController {
                         self.state.selectedPkgIds.removeAll()
                         self.clampCursor(for: .pkgs, count: self.currentVisibleRowCount())
                         if okCount > 0 {
+                            await SystemInventoryCache.shared.invalidateUserInventory()
+                            self.state.appsLoaded = false
+                            self.state.orphansLoaded = false
+                            self.state.servicesLoaded = false
                             self.state.setStatus("Uninstalled \(okCount)/\(targets.count) PKG(s) to Trash ✓")
                         } else {
                             self.state.setStatus(lastErr ?? "PKG uninstall failed", isError: true)
@@ -165,20 +220,20 @@ extension AppController {
         return []
     }
 
-    func buildPkgsRenderData() -> TabRenderData {
+    func buildPkgsRenderData(visibleRange: Range<Int>) -> TabRenderData {
         if let pkg = state.activePkgDetail {
             let files = state.pkgBomFiles
-            let rows = files.map { path in
-                let safe = TrashManager.shared.isSafeToDelete(path)
+            let rows = sliceForViewport(files, range: visibleRange).map { entry in
+                let badge = entry.isProtected ? (entry.isSelfProtected ? "[🔒 self]" : "[🔒 sys]") : "[BOM]"
                 return ListRow(
-                    id: path,
-                    title: sanitizeDisplayName(URL(fileURLWithPath: path).lastPathComponent),
-                    subtitle: sanitizeDisplayName(abbreviateHome(path)),
+                    id: entry.path,
+                    title: sanitizeDisplayName(URL(fileURLWithPath: entry.path).lastPathComponent),
+                    subtitle: sanitizeDisplayName(abbreviateHome(entry.path)),
                     rightText: "",
-                    badge: safe ? "[BOM]" : "[🔒]",
-                    badgeColor: safe ? Theme.cyan : Theme.yellow,
-                    isSelected: state.pkgBomSelectedPaths.contains(path),
-                    isProtected: !safe
+                    badge: badge,
+                    badgeColor: entry.isProtected ? Theme.yellow : Theme.cyan,
+                    isSelected: state.pkgBomSelectedPaths.contains(entry.path),
+                    isProtected: entry.isProtected
                 )
             }
             return TabRenderData(
@@ -196,8 +251,9 @@ extension AppController {
                 ]
             )
         } else {
-            let list = state.filteredIndices.map { state.pkgs[$0] }
-            let rows = list.map { pkg in
+            let indices = state.filteredIndices
+            let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
+                let pkg = state.pkgs[idx]
                 let ver = pkg.version.isEmpty ? "" : "v\(sanitizeDisplayName(pkg.version)) · "
                 let dateStr = pkg.installDate.map { formatRelativeDate($0) + " · " } ?? ""
                 let right = pkg.totalSizeFromBOM > 0 ? formatBytes(pkg.totalSizeFromBOM) : "\(pkg.totalFilesInBOM) files"
@@ -214,8 +270,8 @@ extension AppController {
                 )
             }
             let countLabel = state.filterQuery.isEmpty
-                ? "\(list.count) installed PKG receipt(s)"
-                : "\(list.count)/\(state.pkgs.count) PKG receipt(s)"
+                ? "\(indices.count) installed PKG receipt(s)"
+                : "\(indices.count)/\(state.pkgs.count) PKG receipt(s)"
             return TabRenderData(
                 leftInfo: countLabel,
                 rightInfo: "",
