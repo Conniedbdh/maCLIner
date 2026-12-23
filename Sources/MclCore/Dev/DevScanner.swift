@@ -638,8 +638,10 @@ public enum DevScanner {
             if fm.isExecutableFile(atPath: pip3) {
                 return (pip3, [])
             }
-        }
-        for dir in orderedDirs {
+            let pip = (dir as NSString).appendingPathComponent("pip")
+            if fm.isExecutableFile(atPath: pip) {
+                return (pip, [])
+            }
             let py3 = (dir as NSString).appendingPathComponent("python3")
             if fm.isExecutableFile(atPath: py3) {
                 return (py3, ["-m", "pip"])

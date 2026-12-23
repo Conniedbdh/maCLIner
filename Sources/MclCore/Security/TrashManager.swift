@@ -650,6 +650,21 @@ public final class TrashManager: Sendable {
         return .removable
     }
 
+    /// Returns `true` if `path` exists (regular file, directory, symlink, etc.) OR cannot be `lstat`-ed
+    /// due to `EACCES`/`EPERM` (e.g. an entry inside a root-only `0700` directory requiring `sudo`).
+    internal static func pathExistsOrInaccessible(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        var p = path
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        var st = stat()
+        if lstat(p, &st) == 0 {
+            return true
+        }
+        return errno == EACCES || errno == EPERM
+    }
+
     private static func isPermissionError(_ error: Error) -> Bool {
         let nsErr = error as NSError
         if nsErr.domain == NSCocoaErrorDomain && (
@@ -699,7 +714,7 @@ public final class TrashManager: Sendable {
             }
         }
 
-        let existing = uniqueURLs.filter { fm.fileExists(atPath: $0.path) || isSymlinkAtPath($0.path) }
+        let existing = uniqueURLs.filter { Self.pathExistsOrInaccessible($0.path) }
         let safeURLs = existing.filter {
             isSafeToDelete($0.path, allowThirdPartyPkgReceipts: allowThirdPartyPkgReceipts)
         }
@@ -748,24 +763,6 @@ public final class TrashManager: Sendable {
             }
         }
 
-        // If a privileged preCommand was provided (e.g. root LaunchDaemon bootout) but no item
-        // already routed to sudoURLs, execute preCommand via sudo before unprivileged Trash.
-        if hasPreCommand && sudoURLs.isEmpty && !unprivilegedURLs.isEmpty, let preCommand {
-            let preRes = sudoRunner.runPrivilegedShell(
-                preCommand,
-                reason: "Administrator privileges required to unload system services before trashing."
-            )
-            if !preRes.success {
-                return TrashResult(
-                    success: false,
-                    trashedCount: 0,
-                    skippedProtectedCount: skipped,
-                    bundleFolderPath: nil,
-                    error: preRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-            }
-        }
-
         guard !unprivilegedURLs.isEmpty || !sudoURLs.isEmpty else {
             return TrashResult(
                 success: false,
@@ -774,6 +771,47 @@ public final class TrashManager: Sendable {
                 bundleFolderPath: nil,
                 error: blockedError ?? "All selected paths are protected"
             )
+        }
+
+        // Execute privileged preCommand and/or authenticate sudo BEFORE mutating any unprivileged files,
+        // so cancelling sudo or failing preCommand never leaves a mixed batch half-deleted.
+        var preCommandExecuted = false
+        var sudoAuthenticated = false
+        if !unprivilegedURLs.isEmpty {
+            if hasPreCommand, let preCommand {
+                let preRes = sudoRunner.runPrivilegedShell(
+                    preCommand,
+                    reason: "Administrator privileges required to unload system services before trashing."
+                )
+                if !preRes.success {
+                    return TrashResult(
+                        success: false,
+                        trashedCount: 0,
+                        skippedProtectedCount: skipped,
+                        bundleFolderPath: nil,
+                        error: preRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                }
+                preCommandExecuted = true
+                sudoAuthenticated = true
+            } else if !sudoURLs.isEmpty && geteuid() != 0 {
+                let validPrivilegedCount = sudoURLs.reduce(0) { acc, url in
+                    Self.validatePrivilegedSourcePath(url.path).canonicalPath != nil ? acc + 1 : acc
+                }
+                if validPrivilegedCount > 0 {
+                    let reason = "Privileges needed to move \(validPrivilegedCount) protected item(s) to Trash."
+                    guard sudoRunner.authenticateIfNeeded(reason: reason) else {
+                        return TrashResult(
+                            success: false,
+                            trashedCount: 0,
+                            skippedProtectedCount: skipped,
+                            bundleFolderPath: nil,
+                            error: "sudo authentication cancelled or failed"
+                        )
+                    }
+                    sudoAuthenticated = true
+                }
+            }
         }
 
         // Unprivileged native Trash (Finder Put Back + external volume .Trashes/<uid>)
@@ -858,7 +896,7 @@ public final class TrashManager: Sendable {
         var privilegedValidationError: String? = nil
 
         for pair in movePairs {
-            guard fm.fileExists(atPath: pair.source.path) || isSymlinkAtPath(pair.source.path) else {
+            guard Self.pathExistsOrInaccessible(pair.source.path) else {
                 continue
             }
             let check = Self.validatePrivilegedSourcePath(pair.source.path)
@@ -883,7 +921,7 @@ public final class TrashManager: Sendable {
         }
 
         // Authenticate sudo once up front so multi-chunk moves only prompt once
-        if geteuid() != 0 {
+        if !sudoAuthenticated && geteuid() != 0 {
             let reason = "Privileges needed to move \(validatedPrivilegedPairs.count) protected item(s) to Trash."
             guard sudoRunner.authenticateIfNeeded(reason: reason) else {
                 return TrashResult(
@@ -897,6 +935,7 @@ public final class TrashManager: Sendable {
             }
         }
 
+        let effectivePreCommand = preCommandExecuted ? nil : preCommand
         let moveTuples = validatedPrivilegedPairs.map { (sourcePath: $0.sourcePath, dest: $0.dest) }
         let chunks = Self.chunkPrivilegedMoves(moveTuples)
         let uid = getuid()
@@ -909,8 +948,8 @@ public final class TrashManager: Sendable {
         if chunks.count == 1 {
             let mvChain = chunks[0].joined(separator: " && ")
             let body: String
-            if let preCommand, !preCommand.isEmpty {
-                body = "\(preCommand) ; \(mkdirCmd) && \(mvChain)"
+            if let effectivePreCommand, !effectivePreCommand.isEmpty {
+                body = "\(effectivePreCommand) ; \(mkdirCmd) && \(mvChain)"
             } else {
                 body = "\(mkdirCmd) && \(mvChain)"
             }
@@ -961,8 +1000,8 @@ public final class TrashManager: Sendable {
             let mvChain = chunk.joined(separator: " && ")
             let cmd: String
             if idx == 0 {
-                if let preCommand, !preCommand.isEmpty {
-                    cmd = "\(preCommand) ; \(mkdirCmd) && \(mvChain)"
+                if let effectivePreCommand, !effectivePreCommand.isEmpty {
+                    cmd = "\(effectivePreCommand) ; \(mkdirCmd) && \(mvChain)"
                 } else {
                     cmd = "\(mkdirCmd) && \(mvChain)"
                 }

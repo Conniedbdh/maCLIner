@@ -167,7 +167,7 @@ public final class AppPathsFetcher: Sendable {
         let bundleComponents = appInfo.bundleIdentifier
             .components(separatedBy: ".")
             .compactMap { $0 != "-" ? $0.lowercased() : nil }
-        let bundleLastTwo = bundleComponents.suffix(2).joined()
+        let bundleLastTwo = bundleComponents.suffix(2).joined().pearFormat()
         let formattedAppName = appInfo.appName.pearFormat()
         let appNameLettersOnly = Self.safeLettersOnlyName(formattedAppName: formattedAppName)
         let pathComponentRaw = appInfo.path.deletingPathExtension().lastPathComponent

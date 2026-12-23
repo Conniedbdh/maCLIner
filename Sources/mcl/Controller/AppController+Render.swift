@@ -193,7 +193,8 @@ extension AppController {
             statusIsError: state.statusIsError,
             isBusy: state.isBusy,
             busyText: state.busyText,
-            tick: tick
+            tick: tick,
+            showBusySpinner: state.activeTab != .homebrew
         )
 
         renderer.flush(buf, to: terminal, forceFull: forceFull)

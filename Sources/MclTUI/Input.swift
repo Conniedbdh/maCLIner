@@ -31,7 +31,10 @@ public enum InputReader {
         }
 
         var first: UInt8 = 0
-        guard Darwin.read(STDIN_FILENO, &first, 1) == 1 else {
+        while true {
+            let n = Darwin.read(STDIN_FILENO, &first, 1)
+            if n == 1 { break }
+            if n < 0 && errno == EINTR { continue }
             return nil
         }
 
@@ -77,11 +80,22 @@ public enum InputReader {
     }
 
     private static func readByte(timeoutMs: Int32) -> UInt8? {
-        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-        let ready = poll(&pfd, 1, timeoutMs)
-        guard ready > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return nil }
-        var byte: UInt8 = 0
-        return Darwin.read(STDIN_FILENO, &byte, 1) == 1 ? byte : nil
+        let deadline = CFAbsoluteTimeGetCurrent() + Double(max(0, timeoutMs)) / 1000.0
+        while true {
+            let remainingMs = Int32(max(0, ceil((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)))
+            var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, remainingMs)
+            if ready < 0 {
+                if errno == EINTR && remainingMs > 0 { continue }
+                return nil
+            }
+            guard ready > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return nil }
+            var byte: UInt8 = 0
+            let n = Darwin.read(STDIN_FILENO, &byte, 1)
+            if n == 1 { return byte }
+            if n < 0 && errno == EINTR { continue }
+            return nil
+        }
     }
 
     private static func parseEscapeSequence() -> KeyEvent? {

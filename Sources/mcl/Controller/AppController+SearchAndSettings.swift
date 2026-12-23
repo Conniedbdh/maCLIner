@@ -71,7 +71,7 @@ extension AppController {
                 }
             case .brewAddTap:
                 if !draft.isEmpty {
-                    await runBusy("Adding tap \(draft)...") {
+                    await runBusy("Adding tap \(draft)... (this may take a while)") {
                         let res = await HomebrewService.addTap(draft)
                         self.state.setStatus(res.message, isError: !res.success)
                         if res.success {

@@ -17,12 +17,17 @@ public actor SystemInventoryCache {
     internal var thirdPartyBOMIndexCache: [String: [String: Set<String>]] = [:]
 
     // Single-flight in-flight tasks (prevents duplicate concurrent work across actor reentrancy)
+    private var userInventoryGeneration: UInt64 = 0
     private var systemNamesTask: Task<Set<String>, Never>?
     private var appleBOMTasks: [String: Task<Set<String>, Never>] = [:]
     private var steamGamesTask: Task<[SteamGameInfo], Never>?
     private var mdfindTask: Task<[String], Never>?
     private var cliIndexTask: Task<InstalledCLIIndex, Never>?
     private var thirdPartyBOMTasks: [String: Task<[String: Set<String>], Never>] = [:]
+
+    internal var steamGamesLoader: @Sendable () -> [SteamGameInfo] = {
+        SteamLibraryScanner.discoverInstalledGames()
+    }
 
     public init() {}
 
@@ -59,14 +64,18 @@ public actor SystemInventoryCache {
         if let cached = steamGamesCache { return cached }
         if Task.isCancelled { return [] }
         if let inflight = steamGamesTask { return await inflight.value }
+        let gen = userInventoryGeneration
+        let loader = steamGamesLoader
         let task = Task.detached(priority: .userInitiated) {
-            SteamLibraryScanner.discoverInstalledGames()
+            loader()
         }
         steamGamesTask = task
         let computed = await task.value
-        steamGamesTask = nil
-        guard !Task.isCancelled else { return computed }
-        steamGamesCache = computed
+        if userInventoryGeneration == gen {
+            steamGamesTask = nil
+            guard !Task.isCancelled && !task.isCancelled else { return computed }
+            steamGamesCache = computed
+        }
         return computed
     }
 
@@ -74,14 +83,17 @@ public actor SystemInventoryCache {
         if let cached = mdfindAppPathsCache { return cached }
         if Task.isCancelled { return [] }
         if let inflight = mdfindTask { return await inflight.value }
+        let gen = userInventoryGeneration
         let task = Task.detached(priority: .userInitiated) {
             AppScanner.discoverMDfindAppPaths()
         }
         mdfindTask = task
         let computed = await task.value
-        mdfindTask = nil
-        guard !Task.isCancelled else { return computed }
-        mdfindAppPathsCache = computed
+        if userInventoryGeneration == gen {
+            mdfindTask = nil
+            guard !Task.isCancelled && !task.isCancelled else { return computed }
+            mdfindAppPathsCache = computed
+        }
         return computed
     }
 
@@ -89,14 +101,17 @@ public actor SystemInventoryCache {
         if let cached = cliIndexCache { return cached }
         if Task.isCancelled { return InstalledCLIIndex(exactNames: [], longFormattedNames: []) }
         if let inflight = cliIndexTask { return await inflight.value }
+        let gen = userInventoryGeneration
         let task = Task.detached(priority: .userInitiated) {
             OrphanScanner.buildCLIIndex()
         }
         cliIndexTask = task
         let computed = await task.value
-        cliIndexTask = nil
-        guard !Task.isCancelled else { return computed }
-        cliIndexCache = computed
+        if userInventoryGeneration == gen {
+            cliIndexTask = nil
+            guard !Task.isCancelled && !task.isCancelled else { return computed }
+            cliIndexCache = computed
+        }
         return computed
     }
 
@@ -105,21 +120,31 @@ public actor SystemInventoryCache {
         if let cached = thirdPartyBOMIndexCache[key] { return cached }
         if Task.isCancelled { return [:] }
         if let inflight = thirdPartyBOMTasks[key] { return await inflight.value }
+        let gen = userInventoryGeneration
         let task = Task { await PKGManager.buildThirdPartyBOMIndex(volume: key) }
         thirdPartyBOMTasks[key] = task
         let computed = await task.value
-        thirdPartyBOMTasks[key] = nil
-        guard !Task.isCancelled else { return computed }
-        thirdPartyBOMIndexCache[key] = computed
+        if userInventoryGeneration == gen {
+            thirdPartyBOMTasks[key] = nil
+            guard !Task.isCancelled && !task.isCancelled else { return computed }
+            thirdPartyBOMIndexCache[key] = computed
+        }
         return computed
     }
 
     /// Clears only user-mutable cached inventories; system-immutable caches stay warm.
     public func invalidateUserInventory() {
+        userInventoryGeneration &+= 1
         steamGamesCache = nil
         mdfindAppPathsCache = nil
         cliIndexCache = nil
         thirdPartyBOMIndexCache.removeAll()
+        steamGamesTask?.cancel()
+        mdfindTask?.cancel()
+        cliIndexTask?.cancel()
+        for task in thirdPartyBOMTasks.values {
+            task.cancel()
+        }
         steamGamesTask = nil
         mdfindTask = nil
         cliIndexTask = nil

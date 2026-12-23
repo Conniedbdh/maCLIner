@@ -124,6 +124,10 @@ extension AppController {
 
     func handlePkgsDeleteAction() async {
         if let pkg = state.activePkgDetail {
+            guard !pkg.isProtected else {
+                state.setStatus("Blocked: [🔒 self] protected PKG", isError: true)
+                return
+            }
             let files = Array(state.pkgBomSelectedPaths)
             let safeName = sanitizeDisplayName(pkg.displayName)
             let promptMsg = files.isEmpty
@@ -156,25 +160,51 @@ extension AppController {
         } else {
             let targets = selectedOrFocusedPkgs()
             guard !targets.isEmpty else {
-                state.setStatus("Blocked: [🔒 self] protected PKG", isError: true)
+                if let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
+                   state.pkgs.indices.contains(idx),
+                   state.pkgs[idx].isProtected {
+                    state.setStatus("Blocked: [🔒 self] protected PKG", isError: true)
+                }
                 return
             }
             await runBusy("Preparing uninstall for \(targets.count) PKG(s)...") {
+                async let appleTask = SystemInventoryCache.shared.appleBOMIndex()
+                async let thirdPartyTask = SystemInventoryCache.shared.thirdPartyBOMIndex()
+                let (applePaths, thirdPartyIndex) = await (appleTask, thirdPartyTask)
+                var remainingThirdPartyIndex = thirdPartyIndex
+                let targetIds = Set(targets.map(\.packageId))
+
                 var pkgFiles: [(pkg: PKGInfo, existingFiles: [String])] = []
                 var totalFiles = 0
+                var keptSharedKeys = Set<String>()
                 for pkg in targets {
                     let bom = await PKGManager.loadBOMFiles(for: pkg)
                     let existing: [String] = await Task.detached(priority: .userInitiated) {
                         let fm = FileManager.default
                         return bom.filter { (fm.fileExists(atPath: $0) || isSymlinkAtPath($0)) && TrashManager.shared.isSafeToDelete($0) }
                     }.value
-                    totalFiles += existing.count
-                    pkgFiles.append((pkg, existing))
+                    let (unshared, _) = PKGManager.filterUnsharedFiles(
+                        existing,
+                        excludingPackageId: pkg.packageId,
+                        sharedBOMIndex: remainingThirdPartyIndex,
+                        appleBOMPaths: applePaths
+                    )
+                    for file in existing {
+                        let key = PKGManager.canonicalBOMPathKey(file)
+                        if applePaths.contains(key)
+                            || thirdPartyIndex[key]?.contains(where: { !targetIds.contains($0) }) == true {
+                            keptSharedKeys.insert(key)
+                        }
+                        remainingThirdPartyIndex[key]?.remove(pkg.packageId)
+                    }
+                    totalFiles += unshared.count
+                    pkgFiles.append((pkg, unshared))
                 }
                 let names = targets.map(\.displayName).joined(separator: ", ")
+                let sharedNote = keptSharedKeys.isEmpty ? "" : " (\(keptSharedKeys.count) shared kept)"
                 let promptMsg = totalFiles > 0
-                    ? "Move \(totalFiles) file(s) + PKG receipt(s) (\(names)) to Trash? [y/n]"
-                    : "No files found on disk. Forget PKG receipt(s) (\(names)) to Trash? [y/n]"
+                    ? "Move \(totalFiles) file(s)\(sharedNote) + PKG receipt(s) (\(names)) to Trash? [y/n]"
+                    : "No unshared files to remove\(sharedNote). Forget PKG receipt(s) (\(names)) to Trash? [y/n]"
                 self.requestConfirm(message: promptMsg) { [weak controller = self] in
                     guard let self = controller else { return }
                     await self.runBusy("Uninstalling \(targets.count) PKG(s)...") {
@@ -187,6 +217,7 @@ extension AppController {
                             if res.success {
                                 okCount += 1
                                 self.state.pkgs.removeAll { $0.packageId == entry.pkg.packageId }
+                                await SystemInventoryCache.shared.invalidateUserInventory()
                             } else {
                                 lastErr = res.error
                             }
@@ -195,7 +226,6 @@ extension AppController {
                         self.state.selectedPkgIds.removeAll()
                         self.clampCursor(for: .pkgs, count: self.currentVisibleRowCount())
                         if okCount > 0 {
-                            await SystemInventoryCache.shared.invalidateUserInventory()
                             self.state.appsLoaded = false
                             self.state.orphansLoaded = false
                             self.state.servicesLoaded = false

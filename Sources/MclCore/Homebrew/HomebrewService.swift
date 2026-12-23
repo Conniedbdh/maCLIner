@@ -383,8 +383,16 @@ public enum HomebrewService {
     }
 
     public static func upgradeAll() async -> (success: Bool, message: String) {
-        let res = await runBrew(["upgrade"])
-        return (res.succeeded, res.succeeded ? "All Homebrew packages upgraded" : (firstMeaningfulLine(res.combinedOutput) ?? "Upgrade failed"))
+        let args = ["upgrade"]
+        let res = await runBrew(args)
+        if res.succeeded {
+            return (true, "All Homebrew packages upgraded")
+        }
+        if requiresInteractiveSudo(output: res.combinedOutput), let brew = brewExecutablePath {
+            let code = SudoRunner.shared.runInteractiveInTTY(executable: brew, arguments: args, environment: brewEnv)
+            return (code == 0, code == 0 ? "All Homebrew packages upgraded" : "Upgrade failed (exit \(code))")
+        }
+        return (false, firstMeaningfulLine(res.combinedOutput) ?? "Upgrade failed")
     }
 
     public static func togglePin(package: BrewPackage) async -> (success: Bool, message: String) {

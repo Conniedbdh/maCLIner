@@ -13,8 +13,20 @@ public final class SudoRunner: @unchecked Sendable {
 
     private let lock = NSLock()
     private weak var _ttyDelegate: (any SudoTTYDelegate)?
+    private var _authenticateOverride: (@Sendable (String?) -> Bool)?
+    private var _runPrivilegedShellOverride: (@Sendable (String, String?) -> (success: Bool, output: String))?
 
     public init() {}
+
+    internal var authenticateOverride: (@Sendable (String?) -> Bool)? {
+        get { lock.lock(); defer { lock.unlock() }; return _authenticateOverride }
+        set { lock.lock(); _authenticateOverride = newValue; lock.unlock() }
+    }
+
+    internal var runPrivilegedShellOverride: (@Sendable (String, String?) -> (success: Bool, output: String))? {
+        get { lock.lock(); defer { lock.unlock() }; return _runPrivilegedShellOverride }
+        set { lock.lock(); _runPrivilegedShellOverride = newValue; lock.unlock() }
+    }
 
     public var ttyDelegate: (any SudoTTYDelegate)? {
         get {
@@ -61,6 +73,9 @@ public final class SudoRunner: @unchecked Sendable {
     /// Ensures the user has an active sudo ticket, prompting interactively in cooked TTY mode if needed.
     @discardableResult
     public func authenticateIfNeeded(reason: String? = nil) -> Bool {
+        if let override = authenticateOverride {
+            return override(reason)
+        }
         if geteuid() == 0 || hasCachedTicket() {
             return true
         }
@@ -91,6 +106,9 @@ public final class SudoRunner: @unchecked Sendable {
         _ command: String,
         reason: String? = nil
     ) -> (success: Bool, output: String) {
+        if let override = runPrivilegedShellOverride {
+            return override(command, reason)
+        }
         if geteuid() != 0 {
             guard authenticateIfNeeded(reason: reason) else {
                 return (false, "sudo authentication cancelled or failed")

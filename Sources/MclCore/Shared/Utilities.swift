@@ -221,24 +221,24 @@ public func shellQuote(_ value: String) -> String {
 public func formatBytes(_ bytes: Int64) -> String {
     if bytes <= 0 { return "0 B" }
     if bytes < 1_000 { return "\(bytes) B" }
-    if bytes < 1_000_000 {
+    if bytes < 999_500 {
         let kb = (bytes + 500) / 1_000
         return "\(kb) KB"
     }
-    if bytes < 1_000_000_000 {
+    if bytes < 999_950_000 {
         let tenths = (bytes + 50_000) / 100_000
         let whole = tenths / 10
         let frac = tenths % 10
         return frac == 0 ? "\(whole) MB" : "\(whole).\(frac) MB"
     }
-    if bytes < 1_000_000_000_000 {
+    if bytes < 999_995_000_000 {
         let hundredths = (bytes + 5_000_000) / 10_000_000
         let whole = hundredths / 100
         let frac = hundredths % 100
         if frac == 0 { return "\(whole) GB" }
         return frac < 10 ? "\(whole).0\(frac) GB" : "\(whole).\(frac) GB"
     }
-    let hundredths = (bytes / 10_000_000_000)
+    let hundredths = (bytes / 10_000_000_000) + ((bytes % 10_000_000_000) >= 5_000_000_000 ? 1 : 0)
     let whole = hundredths / 100
     let frac = hundredths % 100
     if frac == 0 { return "\(whole) TB" }

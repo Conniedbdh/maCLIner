@@ -1797,9 +1797,379 @@ struct MclCoreTests {
         #expect(dirs.cacheDir.hasPrefix("/"))
         #expect(dirs.tempDir.hasPrefix("/"))
     }
+
+    @Test("[HIGH-05] AppPathsFetcher normalizes bundleLastTwoComponents via pearFormat for hyphenated and underscored bundle IDs")
+    func bundleLastTwoComponentsPearFormat() {
+        let hyphenApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Synth App.app"),
+            bundleIdentifier: "com.acme-audio.synth-hub",
+            appName: "Synth App",
+            appVersion: "1.0"
+        )
+        let enhancedHyphen = AppPathsFetcher(appInfo: hyphenApp, allApps: [hyphenApp], sensitivity: .enhanced, steamGames: [])
+        let strictHyphen = AppPathsFetcher(appInfo: hyphenApp, allApps: [hyphenApp], sensitivity: .strict, steamGames: [])
+        let hyphenItemURL = URL(fileURLWithPath: "\(homePath)/Library/Preferences/acme-audio.synth-hub.plist")
+        let hyphenNorm = AppPathsFetcher.stripKnownFileExtension(hyphenItemURL.lastPathComponent).pearFormat()
+
+        #expect(enhancedHyphen.matchReasonForApp(normalizedItemName: hyphenNorm, scannedItemURL: hyphenItemURL) == "bundle ID")
+        #expect(strictHyphen.matchReasonForApp(normalizedItemName: hyphenNorm, scannedItemURL: hyphenItemURL) == nil)
+
+        let underscoreApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Synth App.app"),
+            bundleIdentifier: "com.acme_audio.synth_hub",
+            appName: "Synth App",
+            appVersion: "1.0"
+        )
+        let enhancedUnderscore = AppPathsFetcher(appInfo: underscoreApp, allApps: [underscoreApp], sensitivity: .enhanced, steamGames: [])
+        let underscoreItemURL = URL(fileURLWithPath: "\(homePath)/Library/Caches/acme_audio_synth_hub")
+        let underscoreNorm = AppPathsFetcher.stripKnownFileExtension(underscoreItemURL.lastPathComponent).pearFormat()
+
+        #expect(enhancedUnderscore.matchReasonForApp(normalizedItemName: underscoreNorm, scannedItemURL: underscoreItemURL) == "bundle ID")
+    }
+
+    @Test("[HIGH-04] DevScanner.resolvePipExecutable respects VIRTUAL_ENV and CONDA_PREFIX priority when only python3 or pip exists")
+    func pipResolutionRespectsVenvAndCondaWithoutPip3() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-test-pip-prio-\(UUID().uuidString)", isDirectory: true)
+        let venvBin = tmpRoot.appendingPathComponent("venv/bin", isDirectory: true)
+        let condaBin = tmpRoot.appendingPathComponent("conda/bin", isDirectory: true)
+        let fallbackBin = tmpRoot.appendingPathComponent("fallback/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: venvBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: condaBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fallbackBin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        func makeExec(_ url: URL) throws {
+            try "#!/bin/sh\nexit 0\n".write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        let venvPy3 = venvBin.appendingPathComponent("python3")
+        let condaPip = condaBin.appendingPathComponent("pip")
+        let fallbackPip3 = fallbackBin.appendingPathComponent("pip3")
+        try makeExec(venvPy3)
+        try makeExec(condaPip)
+        try makeExec(fallbackPip3)
+
+        // 1. VIRTUAL_ENV with only python3 must beat lower-priority PATH pip3 (and /opt/homebrew/bin/pip3)
+        let fromVenv = DevScanner.resolvePipExecutable(environment: [
+            "VIRTUAL_ENV": tmpRoot.appendingPathComponent("venv").path,
+            "PATH": "\(fallbackBin.path):/usr/bin:/bin"
+        ])
+        #expect(fromVenv?.executable == venvPy3.path)
+        #expect(fromVenv?.baseArgs == ["-m", "pip"])
+
+        // 2. CONDA_PREFIX with pip (no pip3) must beat lower-priority PATH pip3
+        let fromConda = DevScanner.resolvePipExecutable(environment: [
+            "CONDA_PREFIX": tmpRoot.appendingPathComponent("conda").path,
+            "PATH": "\(fallbackBin.path):/usr/bin:/bin"
+        ])
+        #expect(fromConda?.executable == condaPip.path)
+        #expect(fromConda?.baseArgs == [])
+    }
+
+    @Test("[HIGH-02] SystemInventoryCache invalidation cancels in-flight tasks and prevents stale writes over fresh cache")
+    func systemInventoryCacheInvalidationGenerationGuard() async {
+        final class AtomicBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+
+        let cache = SystemInventoryCache()
+        let (staleEnteredStream, staleEnteredCont) = AsyncStream<Void>.makeStream()
+        let staleRelease = DispatchSemaphore(value: 0)
+        let staleObservedCancel = AtomicBool()
+
+        let staleGame = SteamGameInfo(
+            appId: "1",
+            name: "StaleGame",
+            installDir: "StaleGame",
+            installPath: URL(fileURLWithPath: "/tmp/StaleGame")
+        )
+        let freshGame = SteamGameInfo(
+            appId: "2",
+            name: "FreshGame",
+            installDir: "FreshGame",
+            installPath: URL(fileURLWithPath: "/tmp/FreshGame")
+        )
+
+        await cache.setSteamGamesLoaderForTest {
+            staleEnteredCont.yield()
+            staleEnteredCont.finish()
+            staleRelease.wait()
+            staleObservedCancel.set(Task.isCancelled)
+            return [staleGame]
+        }
+
+        // Start in-flight stale fetch
+        let staleTask = Task { await cache.steamGames() }
+        for await _ in staleEnteredStream { break }
+
+        // Invalidate while stale fetch is still running
+        await cache.invalidateUserInventory()
+
+        // Swap loader to fresh data and fetch while stale task is STILL blocked
+        await cache.setSteamGamesLoaderForTest { [freshGame] }
+        let freshResult = await cache.steamGames()
+        #expect(freshResult == [freshGame])
+
+        // Now let the old stale task finish — it must observe cancellation and NOT overwrite cache
+        staleRelease.signal()
+        _ = await staleTask.value
+
+        #expect(staleObservedCancel.get() == true)
+        let cachedAfter = await cache.steamGames()
+        #expect(cachedAfter == [freshGame])
+
+        // Also verify stale completion into an empty invalidated cache does not populate it
+        let cache2 = SystemInventoryCache()
+        let (entered2Stream, entered2Cont) = AsyncStream<Void>.makeStream()
+        let release2 = DispatchSemaphore(value: 0)
+        await cache2.setSteamGamesLoaderForTest {
+            entered2Cont.yield()
+            entered2Cont.finish()
+            release2.wait()
+            return [staleGame]
+        }
+        let staleTask2 = Task { await cache2.steamGames() }
+        for await _ in entered2Stream { break }
+        await cache2.invalidateUserInventory()
+        release2.signal()
+        _ = await staleTask2.value
+
+        let snap2 = await cache2.inspectTestEntries()
+        #expect(snap2.hasSteam == false)
+    }
+
+    @Test("[HIGH-03] TrashManager handles EACCES/EPERM paths via lstat and runs sudo/preCommand before trashing unprivileged files")
+    func trashManagerInaccessiblePathsAndPrivilegedOrdering() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("mcl-test-high03-\(UUID().uuidString)", isDirectory: true)
+        let lockedDir = tmpRoot.appendingPathComponent("locked-000", isDirectory: true)
+        let roDir = tmpRoot.appendingPathComponent("readonly-555", isDirectory: true)
+        let lockedFile = lockedDir.appendingPathComponent("root-style-secret.dat")
+        let roFile = roDir.appendingPathComponent("protected-item.dat")
+        let unprivFile = tmpRoot.appendingPathComponent("user-file.txt")
+        let danglingLink = tmpRoot.appendingPathComponent("dangling-link")
+        let missingFile = tmpRoot.appendingPathComponent("does-not-exist.txt")
+
+        try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
+        try "secret".write(to: lockedFile, atomically: true, encoding: .utf8)
+        try "protected".write(to: roFile, atomically: true, encoding: .utf8)
+        try "user".write(to: unprivFile, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: "/tmp/mcl-nonexistent-\(UUID().uuidString)")
+
+        defer {
+            _ = chmod(lockedDir.path, 0o755)
+            _ = chmod(roDir.path, 0o755)
+            try? fm.removeItem(at: tmpRoot)
+        }
+
+        // 1. lstat-based pathExistsOrInaccessible handles normal files, dangling symlinks, missing files, and EACCES dirs
+        #expect(TrashManager.pathExistsOrInaccessible(unprivFile.path) == true)
+        #expect(TrashManager.pathExistsOrInaccessible(danglingLink.path) == true)
+        #expect(TrashManager.pathExistsOrInaccessible(missingFile.path) == false)
+
+        if geteuid() != 0 {
+            #expect(chmod(lockedDir.path, 0o000) == 0)
+            #expect(fm.fileExists(atPath: lockedFile.path) == false)
+            #expect(isSymlinkAtPath(lockedFile.path) == false)
+            #expect(TrashManager.pathExistsOrInaccessible(lockedFile.path) == true)
+            if case .requiresSudo = TrashManager.shared.checkBundleRemovable(at: lockedFile) {
+                // Expected
+            } else {
+                Issue.record("Expected .requiresSudo for EACCES path inside 0000 dir")
+            }
+            #expect(chmod(lockedDir.path, 0o755) == 0)
+        }
+
+        // Prepare a read-only parent directory (0555) so roFile routes to sudoURLs and passes validatePrivilegedSourcePath
+        #expect(chmod(roDir.path, 0o555) == 0)
+
+        // 2. Mixed batch + sudo auth cancelled -> must fail BEFORE touching unprivileged file
+        let cancelSudo = SudoRunner()
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var authCalls = 0
+            var shellCalls: [String] = []
+            var unprivExistedDuringPre = false
+            func incAuth() { lock.lock(); authCalls += 1; lock.unlock() }
+            func recordShell(_ cmd: String, unprivExists: Bool) {
+                lock.lock()
+                if shellCalls.isEmpty { unprivExistedDuringPre = unprivExists }
+                shellCalls.append(cmd)
+                lock.unlock()
+            }
+        }
+
+        let cancelCounter = Counter()
+        cancelSudo.authenticateOverride = { _ in
+            cancelCounter.incAuth()
+            return false
+        }
+        let cancelTrash = TrashManager(sudoRunner: cancelSudo)
+        let cancelRes = cancelTrash.moveToTrash(urls: [unprivFile, roFile])
+        #expect(cancelRes.success == false)
+        #expect(cancelRes.trashedCount == 0)
+        #expect(cancelCounter.authCalls == 1)
+        #expect(fm.fileExists(atPath: unprivFile.path) == true)
+        #expect(fm.fileExists(atPath: roFile.path) == true)
+
+        // 3a. Mixed batch + failing preCommand -> runs preCommand BEFORE unprivileged Trash and aborts cleanly
+        let failPreSudo = SudoRunner()
+        let failPreCounter = Counter()
+        failPreSudo.runPrivilegedShellOverride = { cmd, _ in
+            failPreCounter.recordShell(cmd, unprivExists: FileManager.default.fileExists(atPath: unprivFile.path))
+            return (false, "bootout failed")
+        }
+        let failPreTrash = TrashManager(sudoRunner: failPreSudo)
+        let failPreRes = failPreTrash.moveToTrash(urls: [unprivFile, roFile], preCommand: "echo __MCL_PRE_FAIL__")
+        #expect(failPreRes.success == false)
+        #expect(failPreRes.trashedCount == 0)
+        #expect(failPreCounter.shellCalls == ["echo __MCL_PRE_FAIL__"])
+        #expect(failPreCounter.unprivExistedDuringPre == true)
+        #expect(fm.fileExists(atPath: unprivFile.path) == true)
+
+        // 3b. Mixed batch + succeeding preCommand -> runs preCommand BEFORE unprivileged Trash and does NOT repeat it in mv chunk
+        let okPreSudo = SudoRunner()
+        let okPreCounter = Counter()
+        let unprivPathCopy = unprivFile.path
+        okPreSudo.authenticateOverride = { _ in
+            okPreCounter.incAuth()
+            return true
+        }
+        okPreSudo.runPrivilegedShellOverride = { cmd, _ in
+            let existed = FileManager.default.fileExists(atPath: unprivPathCopy)
+            okPreCounter.recordShell(cmd, unprivExists: existed)
+            if cmd == "echo __MCL_PRE_OK__" {
+                // Remove temp user file so test never pollutes ~/.Trash while still verifying execution ordering
+                try? FileManager.default.removeItem(atPath: unprivPathCopy)
+            }
+            return (true, "")
+        }
+        let okPreTrash = TrashManager(sudoRunner: okPreSudo)
+        _ = okPreTrash.moveToTrash(urls: [unprivFile, roFile], preCommand: "echo __MCL_PRE_OK__")
+        #expect(okPreCounter.unprivExistedDuringPre == true)
+        #expect(okPreCounter.authCalls == 0) // preCommand already authenticated sudo
+        #expect(okPreCounter.shellCalls.count == 2)
+        #expect(okPreCounter.shellCalls[0] == "echo __MCL_PRE_OK__")
+        #expect(okPreCounter.shellCalls[1].contains("/bin/mv --"))
+        #expect(!okPreCounter.shellCalls[1].contains("__MCL_PRE_OK__"))
+    }
+
+    @Test("[LOW-01] formatBytes rolls over rounding boundaries cleanly and rounds TB without overflow")
+    func formatBytesRoundingBoundaries() {
+        #expect(formatBytes(999_499) == "999 KB")
+        #expect(formatBytes(999_500) == "1 MB")
+        #expect(formatBytes(999_949_999) == "999.9 MB")
+        #expect(formatBytes(999_950_000) == "1 GB")
+        #expect(formatBytes(999_994_999_999) == "999.99 GB")
+        #expect(formatBytes(999_995_000_000) == "1 TB")
+        #expect(formatBytes(1_254_999_999_999) == "1.25 TB")
+        #expect(formatBytes(1_255_000_000_000) == "1.26 TB")
+        #expect(formatBytes(Int64.max).hasSuffix(" TB"))
+    }
+
+    @Test("[MEDIUM-02] HomebrewService.requiresInteractiveSudo detects sudo prompts during brew upgrade")
+    func homebrewUpgradeAllSudoDetection() {
+        let upgradeCaskPrompt = """
+        ==> Upgrading 1 outdated package:
+        docker 4.30 -> 4.31
+        ==> Running installer for docker; the password may be necessary.
+        sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper
+        """
+        #expect(HomebrewService.requiresInteractiveSudo(output: upgradeCaskPrompt) == true)
+
+        let normalUpgradeFailure = """
+        ==> Upgrading 1 outdated package:
+        1password-cli 2.29 -> 2.30
+        Error: Download failed on Cask '1password-cli'
+        """
+        #expect(HomebrewService.requiresInteractiveSudo(output: normalUpgradeFailure) == false)
+    }
+
+    @Test("[MEDIUM-08] TUIWidgets.drawVirtualList aligns titles identically across unselected, selected, and protected rows")
+    func virtualListLockIconAlignment() {
+        let buf = ScreenBuffer(width: 60, height: 5)
+        let rows = [
+            ListRow(id: "1", title: "Alpha", isSelected: false, isProtected: false),
+            ListRow(id: "2", title: "Beta", isSelected: true, isProtected: false),
+            ListRow(id: "3", title: "Gamma", isSelected: false, isProtected: true)
+        ]
+        TUIWidgets.drawVirtualList(
+            into: buf,
+            y: 0,
+            height: 3,
+            rows: rows,
+            cursor: 0,
+            scrollOffset: 0,
+            emptyMessage: "",
+            isLoading: false,
+            loadingMessage: "",
+            tick: 0
+        )
+
+        func columnOf(_ char: String, onRow y: Int) -> Int? {
+            let start = y * buf.width
+            for col in 0..<buf.width {
+                if buf.cells[start + col].text == char {
+                    return col
+                }
+            }
+            return nil
+        }
+
+        let colA = columnOf("A", onRow: 0)
+        let colB = columnOf("B", onRow: 1)
+        let colG = columnOf("G", onRow: 2)
+        #expect(colA != nil)
+        #expect(colA == colB)
+        #expect(colA == colG)
+    }
+
+    @Test("TUIWidgets.drawBottomBar supports static busy indicator without spinner frames")
+    func bottomBarStaticBusyIndicator() {
+        let bufWithSpinner = ScreenBuffer(width: 80, height: 3)
+        TUIWidgets.drawBottomBar(
+            into: bufWithSpinner,
+            confirm: nil,
+            statusMessage: nil,
+            statusIsError: false,
+            isBusy: true,
+            busyText: "Working...",
+            tick: 0,
+            showBusySpinner: true
+        )
+        let rowStart = 2 * bufWithSpinner.width
+        let textWithSpinner = bufWithSpinner.cells[rowStart..<(rowStart + bufWithSpinner.width)].map(\.text).joined()
+        #expect(textWithSpinner.contains("⠋ Working..."))
+
+        let bufStatic = ScreenBuffer(width: 80, height: 3)
+        TUIWidgets.drawBottomBar(
+            into: bufStatic,
+            confirm: nil,
+            statusMessage: nil,
+            statusIsError: false,
+            isBusy: true,
+            busyText: "Running brew upgrade... (this may take a while)",
+            tick: 0,
+            showBusySpinner: false
+        )
+        let textStatic = bufStatic.cells[rowStart..<(rowStart + bufStatic.width)].map(\.text).joined()
+        #expect(!textStatic.contains("⠋"))
+        #expect(textStatic.contains("• Running brew upgrade... (this may take a while)"))
+    }
 }
 
 private extension SystemInventoryCache {
+    func setSteamGamesLoaderForTest(_ loader: @escaping @Sendable () -> [SteamGameInfo]) {
+        steamGamesLoader = loader
+    }
+
     func seedTestEntries() {
         systemNamesCache = ["finder"]
         appleBOMIndexCache["/"] = ["/usr/bin/true"]

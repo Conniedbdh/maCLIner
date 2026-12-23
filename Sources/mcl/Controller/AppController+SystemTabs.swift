@@ -343,10 +343,12 @@ extension AppController {
                 }
                 self.redrawIfNeeded()
                 self.state.selectedServiceIds.removeAll()
-                if let err = lastErr, ok == 0 {
-                    self.state.setStatus(err, isError: true)
+                if ok == targets.count && lastErr == nil {
+                    self.state.setStatus("Removed \(ok) service(s) ✓")
+                } else if ok > 0 {
+                    self.state.setStatus("Removed \(ok)/\(targets.count) service(s); failed: \(lastErr ?? "Remove failed")", isError: true)
                 } else {
-                    self.state.setStatus("Removed \(ok)/\(targets.count) service(s) ✓")
+                    self.state.setStatus(lastErr ?? "Failed to remove service(s)", isError: true)
                 }
                 await self.loadServices(force: true)
             }

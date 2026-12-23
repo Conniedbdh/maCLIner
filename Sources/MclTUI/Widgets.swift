@@ -226,11 +226,11 @@ public enum TUIWidgets {
             let arrow = isFocused ? "> " : "  "
             x += buf.write(x: x, y: drawY, text: arrow, style: CellStyle(fg: Theme.accentBright, bg: bg, bold: true))
 
-            // Checkbox / lock indicator
+            // Checkbox / lock indicator (fixed 4-column width so titles align across all rows)
             let checkText: String
             let checkColor: ANSIColor
             if row.isProtected {
-                checkText = "[🔒] "
+                checkText = " 🔒 "
                 checkColor = Theme.yellow
             } else if row.isSelected {
                 checkText = "[x] "
@@ -308,7 +308,8 @@ public enum TUIWidgets {
         statusIsError: Bool,
         isBusy: Bool,
         busyText: String,
-        tick: Int
+        tick: Int,
+        showBusySpinner: Bool = true
     ) {
         let w = buf.width
         let h = buf.height
@@ -321,7 +322,8 @@ public enum TUIWidgets {
             buf.write(x: 1, y: rowY, text: "⚠ \(confirm.message)", style: CellStyle(fg: Theme.white, bg: bg, bold: true), maxWidth: w - 2)
         } else if isBusy {
             buf.fillRect(x: 0, y: rowY, w: w, h: 1, style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg))
-            buf.write(x: 1, y: rowY, text: "\(spinnerFrame(tick: tick)) \(busyText)", style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg, bold: true), maxWidth: w - 2)
+            let prefix = showBusySpinner ? "\(spinnerFrame(tick: tick)) " : "• "
+            buf.write(x: 1, y: rowY, text: "\(prefix)\(busyText)", style: CellStyle(fg: Theme.cyan, bg: Theme.surfaceBg, bold: true), maxWidth: w - 2)
         } else if let statusMessage, !statusMessage.isEmpty {
             let fg = statusIsError ? Theme.red : Theme.accentBright
             buf.fillRect(x: 0, y: rowY, w: w, h: 1, style: CellStyle(fg: fg, bg: Theme.surfaceBg))

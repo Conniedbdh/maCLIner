@@ -61,13 +61,24 @@ extension AppController {
                     guard let self else { return }
                     await self.runBusy("Clearing folder contents...") {
                         var cleared = 0
+                        var lastErr: String? = nil
                         for item in targets {
                             let res = TrashManager.shared.trashDirectoryContents(at: item.path, bundleName: "Dev-\(item.environmentName)")
-                            if res.success { cleared += 1 }
+                            if res.success {
+                                cleared += 1
+                            } else {
+                                lastErr = res.error ?? lastErr
+                            }
                         }
                         self.redrawIfNeeded()
                         self.state.selectedDevIds.removeAll()
-                        self.state.setStatus("Cleared contents of \(cleared) folder(s) to Trash")
+                        if cleared == targets.count && lastErr == nil {
+                            self.state.setStatus("Cleared contents of \(cleared) folder(s) to Trash ✓")
+                        } else if cleared > 0 {
+                            self.state.setStatus("Cleared \(cleared)/\(targets.count) folder(s); failed: \(lastErr ?? "Clear failed")", isError: true)
+                        } else {
+                            self.state.setStatus(lastErr ?? "Failed to clear folder contents", isError: true)
+                        }
                         await self.loadDev(force: true)
                     }
                 }
