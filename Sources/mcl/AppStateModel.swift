@@ -94,7 +94,7 @@ enum InlineInputPurpose {
 
 struct PendingConfirmation {
     let prompt: ConfirmPrompt
-    let onConfirm: @MainActor () async -> Void
+    let onConfirm: @MainActor () -> Void
 }
 
 struct PKGBomEntry: Identifiable, Hashable, Sendable {

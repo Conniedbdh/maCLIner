@@ -164,7 +164,7 @@ public enum SearchConditions {
         ]
     }
 
-    public static let skipDeepSearch: Set<String> = [
+    public static let skipLibrarySubdirs: Set<String> = [
         "Apple", "Audio", "Bluetooth", "ColorSync", "Components", "CoreAnalytics",
         "CoreMediaIO", "DirectoryServices", "Filesystems", "GPUBundles", "Graphics",
         "KernelCollections", "OSAnalytics", "OpenDirectory", "Sandbox", "Security",
@@ -177,10 +177,10 @@ public enum SearchConditions {
         "GroupContainersAlias", "HomeKit", "IdentityServices", "IntelligencePlatform",
         "Intents", "KeyboardServices", "LanguageModeling", "LockdownMode", "Mail",
         "MediaAnalysis", "Messages", "Metadata", "Mobile Documents", "MobileDevice",
-        "News", "Passes", "PersonalizationPortrait", "Photos", "PrivateCloudCompute",
+        "News", "Notes", "Passes", "Passwords", "PersonalizationPortrait", "Photos", "PrivateCloudCompute",
         "Reminders", "ResponseKit", "Safari", "SafariSafeBrowsing", "SafariSandboxBroker",
         "ScreenRecordings", "StatusKit", "Suggestions", "SyncedPreferences", "Translation",
-        "UnifiedAssetFramework", "Weather", "homeenergyd", "studentd",
+        "UnifiedAssetFramework", "VoiceMemos", "Weather", "Health", "homeenergyd", "studentd",
         "Developer", "Perl", "Ruby", "Java", "Python", "Catacomb", "InstallerSandboxes",
         "Trial", "Updates", "Staging", "ContainerManager", "Daemon Containers",
         "ColorPickers", "Colors", "Compositions", "Contextual Menu Items", "Documentation",

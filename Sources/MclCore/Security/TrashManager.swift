@@ -412,6 +412,10 @@ public final class TrashManager: Sendable {
     /// Checks whether moving or modifying this path requires root privileges.
     public func requiresPrivileges(_ url: URL) -> Bool {
         let path = Self.normalizePath(url.path) ?? url.standardizedFileURL.path
+        if isSymlinkAtPath(path) {
+            let parent = (path as NSString).deletingLastPathComponent
+            return !FileManager.default.isWritableFile(atPath: parent)
+        }
         if path.hasPrefix("/Library/")
             || path.hasPrefix("/private/var/db/receipts/")
             || path.hasPrefix("/var/db/receipts/")
@@ -949,7 +953,7 @@ public final class TrashManager: Sendable {
             let mvChain = chunks[0].joined(separator: " && ")
             let body: String
             if let effectivePreCommand, !effectivePreCommand.isEmpty {
-                body = "\(effectivePreCommand) ; \(mkdirCmd) && \(mvChain)"
+                body = "( \(effectivePreCommand) ) && \(mkdirCmd) && \(mvChain)"
             } else {
                 body = "\(mkdirCmd) && \(mvChain)"
             }
@@ -1001,7 +1005,7 @@ public final class TrashManager: Sendable {
             let cmd: String
             if idx == 0 {
                 if let effectivePreCommand, !effectivePreCommand.isEmpty {
-                    cmd = "\(effectivePreCommand) ; \(mkdirCmd) && \(mvChain)"
+                    cmd = "( \(effectivePreCommand) ) && \(mkdirCmd) && \(mvChain)"
                 } else {
                     cmd = "\(mkdirCmd) && \(mvChain)"
                 }

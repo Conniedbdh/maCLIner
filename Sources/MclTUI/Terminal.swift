@@ -52,6 +52,12 @@ public final class Terminal: SudoTTYDelegate, @unchecked Sendable {
         isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0
     }
 
+    public var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
+    }
+
     public func currentSize() -> TerminalSize {
         var ws = winsize()
         if ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0, ws.ws_col > 0, ws.ws_row > 0 {
@@ -89,7 +95,7 @@ public final class Terminal: SudoTTYDelegate, @unchecked Sendable {
     public func enterRawMode() {
         lock.lock()
         defer { lock.unlock() }
-        guard !active, isTTY else { return }
+        guard !active, isTTY, gTerminatePending == 0 else { return }
 
         if !gHasOriginalTermios {
             var orig = termios()
@@ -127,10 +133,11 @@ public final class Terminal: SudoTTYDelegate, @unchecked Sendable {
         writeRaw("\u{1B}[?1049h\u{1B}[?25l\u{1B}[2J\u{1B}[H")
     }
 
-    public func exitRawMode() {
+    @discardableResult
+    private func exitRawModeIfActive() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard active else { return }
+        guard active else { return false }
 
         // Show cursor, reset attributes, leave alternate screen
         writeRaw("\u{1B}[?25h\u{1B}[0m\u{1B}[?1049l")
@@ -141,24 +148,46 @@ public final class Terminal: SudoTTYDelegate, @unchecked Sendable {
         }
         gInRawMode = false
         active = false
+        return true
+    }
+
+    public func exitRawMode() {
+        _ = exitRawModeIfActive()
     }
 
     /// Cleanly suspends raw mode & alternate screen, runs `body` with real TTY (e.g. native `sudo`),
     /// then restores raw mode and forces a full redraw.
+    /// `lock` is strictly released BEFORE `body()` executes so `@MainActor` can inspect `isActive`
+    /// and `writeRawIfActive` without blocking during interactive password prompts.
     public func runInCookedMode<T: Sendable>(_ body: @Sendable () -> T) -> T {
-        let wasActive: Bool
-        lock.lock()
-        wasActive = active
-        lock.unlock()
+        let wasActive = exitRawModeIfActive()
+        defer {
+            if wasActive {
+                enterRawMode()
+            }
+        }
+        return body()
+    }
 
-        if wasActive {
-            exitRawMode()
-        }
-        let result = body()
-        if wasActive {
-            enterRawMode()
-        }
-        return result
+    /// Writes `string` to STDOUT only while raw TUI mode is active, serialized against
+    /// `enterRawMode()` / `exitRawMode()` so TUI frames can never interleave with cooked-mode TTY I/O.
+    @discardableResult
+    public func writeRawIfActive(_ string: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active else { return false }
+        writeRaw(string)
+        return true
+    }
+
+    internal func setActiveForTest(_ value: Bool) {
+        lock.lock()
+        active = value
+        lock.unlock()
+    }
+
+    internal static func setTerminatePendingForTest(_ value: Bool) {
+        gTerminatePending = value ? 1 : 0
     }
 
     public func writeRaw(_ string: String) {

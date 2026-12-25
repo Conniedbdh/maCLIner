@@ -203,14 +203,50 @@ public enum HomebrewService {
         return (parsed, nil)
     }
 
-    /// Searches remote/local Homebrew catalog in a single `brew search -- <query>` call.
+    /// Searches remote/local Homebrew catalog deterministically by querying formulae and casks in parallel.
     public static func searchCatalog(query: String, installedNames: Set<String>) async -> [BrewPackage] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        let res = await runBrew(["search", "--", trimmed])
-        guard res.succeeded else { return [] }
-        return parseSearchCatalogOutput(res.stdout, installedNames: installedNames)
+        async let formulaRes = runBrew(["search", "--formula", "--", trimmed])
+        async let caskRes = runBrew(["search", "--cask", "--", trimmed])
+        let (fRes, cRes) = await (formulaRes, caskRes)
+
+        var results: [BrewPackage] = []
+        if fRes.succeeded {
+            results.append(contentsOf: parseTypedSearchOutput(fRes.stdout, isCask: false, installedNames: installedNames))
+        }
+        if cRes.succeeded {
+            results.append(contentsOf: parseTypedSearchOutput(cRes.stdout, isCask: true, installedNames: installedNames))
+        }
+        return results
+    }
+
+    internal static func parseTypedSearchOutput(
+        _ output: String,
+        isCask: Bool,
+        installedNames: Set<String>
+    ) -> [BrewPackage] {
+        let prefix = isCask ? "cask" : "formula"
+        var results: [BrewPackage] = []
+        var seen = Set<String>()
+        for raw in output.components(separatedBy: .newlines) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("==>"),
+                  !trimmed.hasPrefix("Warning:"),
+                  !trimmed.hasPrefix("Error:") else {
+                continue
+            }
+            let name = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace).first.map(String.init) ?? trimmed
+            guard !name.isEmpty, seen.insert(name).inserted else { continue }
+            results.append(BrewPackage(
+                name: name,
+                isCask: isCask,
+                isInstalled: installedNames.contains("\(prefix):\(name)")
+            ))
+        }
+        return results
     }
 
     internal static func parseSearchCatalogOutput(

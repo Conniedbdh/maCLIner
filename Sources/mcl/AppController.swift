@@ -36,6 +36,12 @@ final class ScanTasks {
         generations[scope] = (generations[scope] ?? 0) &+ 1
     }
 
+    func cancelAll() {
+        for scope in Array(tasks.keys) {
+            cancel(scope)
+        }
+    }
+
     func wait(_ scope: ScanScope) async {
         await tasks[scope]?.value
     }
@@ -47,6 +53,7 @@ final class AppController {
     let renderer = ScreenRenderer()
     let state = AppStateModel()
     let scans = ScanTasks()
+    var busyTask: Task<Void, Never>? = nil
     var shouldQuit = false
     var tick = 0
     var needsRender = true
@@ -69,6 +76,7 @@ final class AppController {
         var lastSpinnerTick = CFAbsoluteTimeGetCurrent()
 
         while !shouldQuit && !terminal.shouldTerminate() {
+            let isTerminalActive = terminal.isActive
             let resized = terminal.consumeResizeFlag()
             let forceRedraw = resized || terminal.consumeFullRedraw()
             if forceRedraw {
@@ -86,22 +94,47 @@ final class AppController {
                 }
             }
 
-            if needsRender {
+            if needsRender && isTerminalActive {
                 render(forceFull: forceRedraw)
                 needsRender = false
             }
 
-            // Poll STDIN on a detached thread so Swift concurrency tasks keep making progress!
-            let pollMs: Int32 = animating ? 50 : 120
-            let key: KeyEvent? = await Task.detached(priority: .userInitiated) {
-                InputReader.pollKey(timeoutMs: pollMs)
-            }.value
+            if state.isBusy {
+                // Never read STDIN while a busy task is running (prevents stealing bytes from
+                // interactive `sudo` / `brew` TTY prompts). Keep pumping spinner, SIGWINCH, and SIGTERM.
+                try? await Task.sleep(for: .milliseconds(50))
+            } else {
+                // Poll STDIN on a detached thread so Swift concurrency tasks keep making progress!
+                let pollMs: Int32 = animating ? 50 : 120
+                let key: KeyEvent? = await Task.detached(priority: .userInitiated) {
+                    InputReader.pollKey(timeoutMs: pollMs)
+                }.value
 
-            if let key {
-                await handleKey(key)
-                needsRender = true
+                if let key {
+                    handleKey(key)
+                    needsRender = true
+                }
             }
         }
+
+        await shutdownGracefully()
+    }
+
+    /// Cancels read-only scans and gives any in-flight `busyTask` (e.g. Trash move / `chown`)
+    /// a bounded grace period to finish cleanly on `SIGTERM` without hanging indefinitely if
+    /// blocked on an interactive `sudo` or long-running `brew` subprocess.
+    private func shutdownGracefully(graceSeconds: Double = 2.0) async {
+        scans.cancelAll()
+
+        guard let activeBusy = busyTask else { return }
+        activeBusy.cancel()
+
+        if terminal.isActive {
+            state.busyText = "Shutting down..."
+            render(forceFull: false)
+        }
+
+        _ = await waitForTaskWithTimeout(activeBusy, seconds: graceSeconds)
     }
 
     // MARK: - Key Handling
@@ -136,7 +169,8 @@ final class AppController {
             "м": "v", "М": "V",
             "и": "b", "И": "B",
             "т": "n", "Т": "N",
-            "ь": "m", "Ь": "M"
+            "ь": "m", "Ь": "M",
+            ".": "/"
         ]
         if let mapped = ruToEn[ch] {
             return .char(mapped)
@@ -144,10 +178,10 @@ final class AppController {
         return key
     }
 
-    private func handleKey(_ rawKey: KeyEvent) async {
+    private func handleKey(_ rawKey: KeyEvent) {
         // 1. Inline text input & fast `/` search filter receive raw characters (Cyrillic works natively)
         if let inputMode = state.activeInput {
-            await handleInlineInput(rawKey, mode: inputMode)
+            handleInlineInput(rawKey, mode: inputMode)
             return
         }
         if state.isSearchInputActive {
@@ -158,13 +192,13 @@ final class AppController {
         // Normalize Russian layout -> QWERTY for all command hotkeys
         let key = Self.normalizeHotkey(rawKey)
 
-        // 2. Two-step confirmation bar intercepts all keys ([y/n] / Esc / q / Ctrl+C)
+        // 2. Two-step confirmation bar intercepts all keys ([y/n] / Esc / q)
         if let confirm = state.pendingConfirm {
             switch key {
             case .char("y"), .char("Y"):
                 state.pendingConfirm = nil
-                await confirm.onConfirm()
-            case .char("n"), .char("N"), .escape, .ctrlC, .char("q"), .char("Q"):
+                confirm.onConfirm()
+            case .char("n"), .char("N"), .escape, .char("q"), .char("Q"):
                 state.pendingConfirm = nil
                 state.setStatus("Cancelled")
             default:
@@ -187,7 +221,7 @@ final class AppController {
 
         // 5. Brew package detail popup
         if state.activeTab == .homebrew, state.activeBrewDetail != nil {
-            if key == .escape || key == .ctrlC || key == .left || key == .char("q") || key == .char("Q") {
+            if key == .escape || key == .left || key == .char("q") || key == .char("Q") {
                 state.activeBrewDetail = nil
             }
             return
@@ -195,9 +229,6 @@ final class AppController {
 
         // 6. Global quit / help / settings / refresh
         switch key {
-        case .ctrlC:
-            shouldQuit = true
-            return
         case .char("q"), .char("Q"):
             if state.activeTab == .apps, state.activeAppDetail != nil {
                 exitDrillDown()
@@ -235,24 +266,14 @@ final class AppController {
         let viewportH = listGeometry(for: terminal.currentSize().height).height
 
         switch key {
-        case .up, .char("k"):
+        case .up:
             if count > 0 {
                 state.currentCursor = max(0, state.currentCursor - 1)
                 state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
             }
-        case .down, .char("j"):
+        case .down:
             if count > 0 {
                 state.currentCursor = min(count - 1, state.currentCursor + 1)
-                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
-            }
-        case .pageUp:
-            if count > 0 {
-                state.currentCursor = max(0, state.currentCursor - max(1, viewportH - 1))
-                state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
-            }
-        case .pageDown:
-            if count > 0 {
-                state.currentCursor = min(count - 1, state.currentCursor + max(1, viewportH - 1))
                 state.currentScroll = TUIWidgets.adjustScroll(cursor: state.currentCursor, scrollOffset: state.currentScroll, viewportHeight: viewportH, totalCount: count)
             }
         case .home:
@@ -284,11 +305,11 @@ final class AppController {
         case .char("a"), .char("A"):
             toggleSelectAll()
         case .enter, .right:
-            await handleEnterOrDrillDown()
-        case .char("d"), .char("D"), .backspace, .delete:
-            await handleDeleteAction()
+            handleEnterOrDrillDown()
+        case .char("d"), .char("D"):
+            handleDeleteAction()
         default:
-            await handleTabSpecificKey(key)
+            handleTabSpecificKey(key)
         }
     }
 
@@ -361,12 +382,11 @@ final class AppController {
         }
     }
 
-    private func handleTabSpecificKey(_ key: KeyEvent) async {
+    private func handleTabSpecificKey(_ key: KeyEvent) {
         switch state.activeTab {
-        case .homebrew: await handleHomebrewKey(key)
-        case .dev: await handleDevKey(key)
-        case .pkgs: handlePkgsKey(key)
-        case .services: await handleServicesKey(key)
+        case .homebrew: handleHomebrewKey(key)
+        case .dev: handleDevKey(key)
+        case .services: handleServicesKey(key)
         default: break
         }
     }
@@ -395,23 +415,23 @@ final class AppController {
         }
     }
 
-    private func handleEnterOrDrillDown() async {
+    private func handleEnterOrDrillDown() {
         switch state.activeTab {
         case .apps: handleAppsEnterOrDrillDown()
-        case .homebrew: await handleHomebrewEnter()
+        case .homebrew: handleHomebrewEnter()
         case .pkgs: handlePkgsEnterOrDrillDown()
         default: toggleSelectionAtCursor()
         }
     }
 
-    private func handleDeleteAction() async {
+    private func handleDeleteAction() {
         switch state.activeTab {
-        case .apps: await handleAppsDeleteAction()
+        case .apps: handleAppsDeleteAction()
         case .homebrew: handleHomebrewDeleteAction()
         case .orphaned: handleOrphanedDeleteAction()
         case .dev: handleDevDeleteAction()
         case .plugins: handlePluginsDeleteAction()
-        case .pkgs: await handlePkgsDeleteAction()
+        case .pkgs: handlePkgsDeleteAction()
         case .services: handleServicesDeleteAction()
         }
     }
@@ -428,7 +448,7 @@ final class AppController {
     }
 
     /// Confirmation is always mandatory and cannot be bypassed via config.
-    func requestConfirm(message: String, isDanger: Bool = true, action: @escaping @MainActor () async -> Void) {
+    func requestConfirm(message: String, isDanger: Bool = true, action: @escaping @MainActor () -> Void) {
         state.pendingConfirm = PendingConfirmation(
             prompt: ConfirmPrompt(message: message, isDanger: isDanger),
             onConfirm: action
@@ -436,22 +456,37 @@ final class AppController {
     }
 
     func redrawIfNeeded() {
+        guard terminal.isActive else { return }
         if terminal.consumeFullRedraw() {
             renderer.invalidate()
             render(forceFull: true)
         }
     }
 
-    func runBusy(_ text: String, _ work: @escaping @MainActor () async -> Void) async {
+    /// Runs a busy operation in a background task without stalling the `run()` event loop,
+    /// keeping the spinner and `SIGWINCH`/`SIGTERM` handling responsive while pausing STDIN polling.
+    func runBusy(_ text: String, _ work: @escaping @MainActor () async -> Void) {
+        guard !state.isBusy, !shouldQuit, !terminal.shouldTerminate() else { return }
         state.isBusy = true
         state.busyText = sanitizeDisplayName(text)
-        render(forceFull: false)
-        defer {
-            tcflush(STDIN_FILENO, TCIFLUSH)
-            state.isBusy = false
-            state.busyText = ""
-            needsRender = true
+        needsRender = true
+        if terminal.isActive {
+            render(forceFull: false)
+            needsRender = false
         }
-        await work()
+        busyTask = Task { [weak self] in
+            defer {
+                if let self {
+                    if self.terminal.isActive {
+                        tcflush(STDIN_FILENO, TCIFLUSH)
+                    }
+                    self.state.isBusy = false
+                    self.state.busyText = ""
+                    self.busyTask = nil
+                    self.needsRender = true
+                }
+            }
+            await work()
+        }
     }
 }

@@ -41,7 +41,7 @@ public enum PKGManager {
             if packageKitLoaded, let pkgs = loadViaPackageKit(volume: volume), !pkgs.isEmpty {
                 return pkgs
             }
-            return loadViaPkgutil()
+            return loadViaPkgutil(volume: volume)
         }.value
     }
 
@@ -269,7 +269,8 @@ public enum PKGManager {
     public static func uninstallPackage(
         _ package: PKGInfo,
         selectedFiles: [String],
-        sharedBOMIndex: [String: Set<String>]? = nil
+        sharedBOMIndex: [String: Set<String>]? = nil,
+        appleBOMPaths: Set<String>? = nil
     ) async -> TrashResult {
         guard !package.isProtected, !package.packageId.lowercased().hasPrefix("com.apple.") else {
             return TrashResult(success: false, trashedCount: 0, skippedProtectedCount: 1, bundleFolderPath: nil, error: "Package is protected")
@@ -283,7 +284,7 @@ public enum PKGManager {
         let applePaths: Set<String>
         if let precomputed = sharedBOMIndex {
             thirdPartyIndex = precomputed
-            applePaths = []
+            applePaths = appleBOMPaths ?? []
         } else {
             async let appleTask = SystemInventoryCache.shared.appleBOMIndex()
             async let thirdPartyTask = SystemInventoryCache.shared.thirdPartyBOMIndex()
@@ -296,7 +297,7 @@ public enum PKGManager {
             appleBOMPaths: applePaths
         )
 
-        return await Task.detached(priority: .userInitiated) {
+        let existingTargets: [URL] = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             var urls = unsharedFiles
                 .filter { fm.fileExists(atPath: $0) || isSymlinkAtPath($0) }
@@ -304,8 +305,27 @@ public enum PKGManager {
             for receipt in package.receiptStoragePaths where fm.fileExists(atPath: receipt) || isSymlinkAtPath(receipt) {
                 urls.append(URL(fileURLWithPath: receipt))
             }
+            return urls
+        }.value
+
+        if existingTargets.isEmpty {
+            let forgot = await forgetPackage(package)
+            if skippedSharedCount == 0 {
+                return forgot
+            }
+            return TrashResult(
+                success: forgot.success,
+                trashedCount: forgot.trashedCount,
+                skippedProtectedCount: forgot.skippedProtectedCount + skippedSharedCount,
+                bundleFolderPath: forgot.bundleFolderPath,
+                error: forgot.error,
+                trashedURLs: forgot.trashedURLs
+            )
+        }
+
+        return await Task.detached(priority: .userInitiated) {
             let result = TrashManager.shared.moveToTrash(
-                urls: urls,
+                urls: existingTargets,
                 bundleName: "PKG-\(package.displayName)",
                 forcePrivileged: true,
                 allowThirdPartyPkgReceipts: true
@@ -318,7 +338,8 @@ public enum PKGManager {
                 trashedCount: result.trashedCount,
                 skippedProtectedCount: result.skippedProtectedCount + skippedSharedCount,
                 bundleFolderPath: result.bundleFolderPath,
-                error: result.error
+                error: result.error,
+                trashedURLs: result.trashedURLs
             )
         }.value
     }
@@ -361,7 +382,7 @@ public enum PKGManager {
         if packageKitLoaded, let pkEntries = loadAllReceiptEntriesViaPackageKit(volume: volume), !pkEntries.isEmpty {
             return pkEntries
         }
-        return loadAllReceiptEntriesViaPkgutil()
+        return loadAllReceiptEntriesViaPkgutil(volume: volume)
     }
 
     // MARK: - Dynamic PackageKit Bridge (ARC-safe @objc optional dispatch)
@@ -408,8 +429,12 @@ public enum PKGManager {
         }
     }
 
-    private static func loadAllReceiptEntriesViaPkgutil() -> [ReceiptEntry] {
-        let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--pkgs"])
+    private static func loadAllReceiptEntriesViaPkgutil(volume: String = "/") -> [ReceiptEntry] {
+        let res = ProcessRunner.runSync(
+            executable: "/usr/sbin/pkgutil",
+            arguments: ["--volume", volume, "--pkgs"],
+            environment: ProcessRunner.systemEnvironment
+        )
         guard res.succeeded else { return [] }
         let fm = FileManager.default
         let ids = res.stdout
@@ -488,8 +513,12 @@ public enum PKGManager {
 
     // MARK: - Fallback via /usr/sbin/pkgutil
 
-    private static func loadViaPkgutil() -> [PKGInfo] {
-        let res = ProcessRunner.runSync(executable: "/usr/sbin/pkgutil", arguments: ["--pkgs"])
+    private static func loadViaPkgutil(volume: String = "/") -> [PKGInfo] {
+        let res = ProcessRunner.runSync(
+            executable: "/usr/sbin/pkgutil",
+            arguments: ["--volume", volume, "--pkgs"],
+            environment: ProcessRunner.systemEnvironment
+        )
         guard res.succeeded else { return [] }
         let fm = FileManager.default
         let ids = res.stdout

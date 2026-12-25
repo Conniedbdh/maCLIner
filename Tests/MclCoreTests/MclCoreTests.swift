@@ -113,7 +113,7 @@ struct MclCoreTests {
             appName: "Google Drive",
             appVersion: "100.0"
         )
-        let fetcher = AppPathsFetcher(appInfo: chrome, allApps: [chrome, drive], sensitivity: .deep)
+        let fetcher = AppPathsFetcher(appInfo: chrome, allApps: [chrome, drive], sensitivity: .enhanced)
 
         let googleRoot = URL(fileURLWithPath: "\(homePath)/Library/Application Support/Google")
         #expect(fetcher.isProtectedSystemOrSiblingURL(googleRoot))
@@ -274,8 +274,8 @@ struct MclCoreTests {
         #expect(fetcherEnabled.matchesFileContent(at: plistURL))
     }
 
-    @Test("OrphanScanner resolves UUID containers and preserves short app names in Deep mode")
-    func orphanUuidContainersAndDeepShortNames() throws {
+    @Test("OrphanScanner resolves UUID containers and preserves short app names in Enhanced mode")
+    func orphanUuidContainersAndEnhancedShortNames() throws {
         let tmpContainers = FileManager.default.temporaryDirectory
             .appendingPathComponent("mcl-test-orphans-\(UUID().uuidString)/Containers", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpContainers, withIntermediateDirectories: true)
@@ -287,9 +287,9 @@ struct MclCoreTests {
             appName: "Arc",
             appVersion: "1.0"
         )
-        let scanner = OrphanScanner(installedApps: [installedArc], sensitivity: .deep)
+        let scanner = OrphanScanner(installedApps: [installedArc], sensitivity: .enhanced)
 
-        // Short app name must stay protected even in Deep mode
+        // Short app name must stay protected even in Enhanced mode
         let arcSupport = URL(fileURLWithPath: "\(homePath)/Library/Application Support/Arc")
         #expect(scanner.shouldSkipCandidate(name: "Arc", url: arcSupport))
 
@@ -352,7 +352,7 @@ struct MclCoreTests {
           "brewCleanupOnAppUninstall": true,
           "confirmBeforeDelete": false,
           "customAppFolders": ["/Applications", "~/Apps"],
-          "searchSensitivity": "deep",
+          "searchSensitivity": "enhanced",
           "searchTextContent": true
         }
         """
@@ -360,7 +360,7 @@ struct MclCoreTests {
         try legacyJSON.write(to: configURL, atomically: true, encoding: .utf8)
 
         let decoded = try JSONDecoder().decode(MclConfig.self, from: Data(legacyJSON.utf8))
-        #expect(decoded.searchSensitivity == .deep)
+        #expect(decoded.searchSensitivity == .enhanced)
         #expect(decoded.searchTextContent == true)
         #expect(decoded.brewCleanupOnAppUninstall == true)
         #expect(decoded.customAppFolders == ["/Applications", "~/Apps"])
@@ -666,7 +666,7 @@ struct MclCoreTests {
         let insidersFetcher = AppPathsFetcher(
             appInfo: vscodeInsiders,
             allApps: allApps,
-            sensitivity: .deep,
+            sensitivity: .enhanced,
             steamGames: []
         )
         #expect(insidersFetcher.isProtectedSystemOrSiblingURL(
@@ -686,7 +686,7 @@ struct MclCoreTests {
         let nightlyFetcher = AppPathsFetcher(
             appInfo: firefoxNightly,
             allApps: allApps,
-            sensitivity: .deep,
+            sensitivity: .enhanced,
             steamGames: []
         )
         #expect(nightlyFetcher.isProtectedSystemOrSiblingURL(
@@ -729,7 +729,7 @@ struct MclCoreTests {
             appInfo: targetApp,
             allApps: allApps + [targetApp],
             locations: customLocs,
-            sensitivity: .deep,
+            sensitivity: .enhanced,
             steamGames: []
         )
         let foundPaths = await recFetcher.findRelatedFiles().map(\.url.path)
@@ -852,7 +852,7 @@ struct MclCoreTests {
         )
         let scanner = OrphanScanner(
             installedApps: [],
-            sensitivity: .deep,
+            sensitivity: .enhanced,
             utilitiesApps: [utilApp],
             steamGames: discoveredGames
         )
@@ -1149,8 +1149,8 @@ struct MclCoreTests {
             appName: "Claude",
             appVersion: "1.0"
         )
-        let cliFetcher = AppPathsFetcher(appInfo: probeApp, allApps: [probeApp], sensitivity: .deep, steamGames: [])
-        let orphanScanner = OrphanScanner(installedApps: [], sensitivity: .deep, utilitiesApps: [], steamGames: [], mdfindAppPaths: [])
+        let cliFetcher = AppPathsFetcher(appInfo: probeApp, allApps: [probeApp], sensitivity: .enhanced, steamGames: [])
+        let orphanScanner = OrphanScanner(installedApps: [], sensitivity: .enhanced, utilitiesApps: [], steamGames: [], mdfindAppPaths: [])
 
         for dotdir in [".claude", ".codex", ".gemini"] {
             let rootURL = URL(fileURLWithPath: "\(homePath)/\(dotdir)")
@@ -1192,7 +1192,7 @@ struct MclCoreTests {
             appInfo: copy1,
             allApps: [copy1, copy2],
             locations: customLocs,
-            sensitivity: .deep,
+            sensitivity: .enhanced,
             steamGames: []
         )
         #expect(dupFetcher.hasDuplicateSiblingInstall == true)
@@ -1204,7 +1204,7 @@ struct MclCoreTests {
             appInfo: copy1,
             allApps: [copy1],
             locations: customLocs,
-            sensitivity: .deep,
+            sensitivity: .enhanced,
             steamGames: []
         )
         #expect(singleFetcher.hasDuplicateSiblingInstall == false)
@@ -2162,6 +2162,336 @@ struct MclCoreTests {
         let textStatic = bufStatic.cells[rowStart..<(rowStart + bufStatic.width)].map(\.text).joined()
         #expect(!textStatic.contains("⠋"))
         #expect(textStatic.contains("• Running brew upgrade... (this may take a while)"))
+    }
+
+    @Test("[HIGH-01] Terminal.runInCookedMode releases lock before body, blocks inactive writes, and waitForTaskWithTimeout never hangs on blocked tasks")
+    func terminalCookedModeLockReleaseAndShutdownTimeout() async {
+        // 1. Verify Terminal.lock is strictly released BEFORE body() executes in runInCookedMode
+        let term = Terminal()
+        term.setActiveForTest(true)
+        #expect(term.isActive == true)
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let allowBodyExit = DispatchSemaphore(value: 0)
+        let cookedTask = Task.detached(priority: .userInitiated) {
+            term.runInCookedMode {
+                enteredCont.yield()
+                enteredCont.finish()
+                _ = allowBodyExit.wait(timeout: .now() + 2.0)
+                return 42
+            }
+        }
+
+        for await _ in enteredStream { break }
+
+        // While body() is blocked (simulating posix_spawn sudo password prompt),
+        // isActive and writeRawIfActive MUST NOT deadlock on Terminal.lock and must report inactive.
+        #expect(term.isActive == false)
+        #expect(term.writeRawIfActive("should-not-write") == false)
+
+        let renderer = ScreenRenderer()
+        let buf = ScreenBuffer(width: 20, height: 2)
+        buf.write(x: 0, y: 0, text: "hidden")
+        renderer.flush(buf, to: term, forceFull: true)
+
+        // Simulate SIGTERM arriving during cooked mode: enterRawMode must NOT re-enable raw mode
+        Terminal.setTerminatePendingForTest(true)
+        defer { Terminal.setTerminatePendingForTest(false) }
+
+        allowBodyExit.signal()
+        let bodyResult = await cookedTask.value
+        #expect(bodyResult == 42)
+        #expect(term.isActive == false)
+
+        // 2. waitForTaskWithTimeout returns true immediately for fast tasks
+        let fastTask: Task<Void, Never> = Task {
+            _ = try? await Task.sleep(for: .milliseconds(20))
+        }
+        let fastStart = CFAbsoluteTimeGetCurrent()
+        let fastDone = await waitForTaskWithTimeout(fastTask, seconds: 2.0)
+        let fastElapsed = CFAbsoluteTimeGetCurrent() - fastStart
+        #expect(fastDone == true)
+        #expect(fastElapsed < 1.0)
+
+        // 3. waitForTaskWithTimeout returns false promptly even when a task is blocked in a non-cancellable POSIX wait
+        func blockOnSemaphore(_ sem: DispatchSemaphore) {
+            _ = sem.wait(timeout: .now() + 5.0)
+        }
+        let blockSem = DispatchSemaphore(value: 0)
+        let stuckTask: Task<Void, Never> = Task.detached {
+            blockOnSemaphore(blockSem)
+        }
+        let stuckStart = CFAbsoluteTimeGetCurrent()
+        let stuckDone = await waitForTaskWithTimeout(stuckTask, seconds: 0.15)
+        let stuckElapsed = CFAbsoluteTimeGetCurrent() - stuckStart
+        blockSem.signal()
+        #expect(stuckDone == false)
+        #expect(stuckElapsed < 1.0)
+    }
+
+    @Test("[HIGH-02..05] Dangling symlinks need no sudo, invalid bundle IDs blocked in Enhanced, privileged preCommand uses &&, and typed brew search is deterministic")
+    func auditHighFixesRegressions() throws {
+        // HIGH-02: User-owned dangling symlink in writable dir must NOT report isProtected or require sudo
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("mcl-test-high02-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let danglingLink = tmpRoot.appendingPathComponent("dangling-user.link")
+        try fm.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: "/tmp/mcl-missing-\(UUID().uuidString)")
+        #expect(danglingLink.isProtected == false)
+        #expect(TrashManager.shared.requiresPrivileges(danglingLink) == false)
+
+        // HIGH-03: Invalid bundle IDs must NOT match via bundleLastTwoComponents or formattedBaseBundleId
+        let badBundleApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/UnrelatedName.app"),
+            bundleIdentifier: "com.bad/id",
+            appName: "UnrelatedName",
+            appVersion: "1.0"
+        )
+        let badFetcher = AppPathsFetcher(appInfo: badBundleApp, allApps: [badBundleApp], sensitivity: .enhanced, steamGames: [])
+        #expect(badFetcher.matchReasonForApp(
+            normalizedItemName: "combadid",
+            scannedItemURL: URL(fileURLWithPath: "\(homePath)/Library/Caches/combadid")
+        ) == nil)
+
+        let singleSegApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/OtherApp.app"),
+            bundleIdentifier: "singlewordid",
+            appName: "OtherApp",
+            appVersion: "1.0"
+        )
+        let singleFetcher = AppPathsFetcher(appInfo: singleSegApp, allApps: [singleSegApp], sensitivity: .enhanced, steamGames: [])
+        #expect(singleFetcher.matchReasonForApp(
+            normalizedItemName: "singlewordid",
+            scannedItemURL: URL(fileURLWithPath: "\(homePath)/Library/Caches/singlewordid")
+        ) == nil)
+
+        // HIGH-04: Privileged-only batch with preCommand must chain preCommand with && (not ;) so failure aborts mv
+        let roDir = tmpRoot.appendingPathComponent("ro-dir", isDirectory: true)
+        try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let roFile = roDir.appendingPathComponent("item.dat")
+        try "data".write(to: roFile, atomically: true, encoding: .utf8)
+        #expect(chmod(roDir.path, 0o555) == 0)
+        defer { _ = chmod(roDir.path, 0o755) }
+
+        final class CmdCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var commands: [String] = []
+            func add(_ c: String) { lock.lock(); commands.append(c); lock.unlock() }
+        }
+        let capture = CmdCapture()
+        let mockSudo = SudoRunner()
+        mockSudo.authenticateOverride = { _ in true }
+        mockSudo.runPrivilegedShellOverride = { cmd, _ in
+            capture.add(cmd)
+            return (false, "preCommand failed")
+        }
+        let mockTrash = TrashManager(sudoRunner: mockSudo)
+        let preRes = mockTrash.moveToTrash(urls: [roFile], preCommand: "false", forcePrivileged: true)
+        #expect(preRes.success == false)
+        #expect(capture.commands.first?.contains("( false ) && /bin/mkdir") == true)
+
+        // HIGH-05: Typed brew search parser classifies formulae vs casks deterministically even for shared names
+        let formulaPkgs = HomebrewService.parseTypedSearchOutput("==> Formulae\ndocker\nWarning: ignored\ndocker-compose\n", isCask: false, installedNames: ["formula:docker"])
+        #expect(formulaPkgs.map(\.name) == ["docker", "docker-compose"])
+        #expect(formulaPkgs.allSatisfy { !$0.isCask })
+        #expect(formulaPkgs[0].isInstalled == true)
+        #expect(formulaPkgs[1].isInstalled == false)
+
+        let caskPkgs = HomebrewService.parseTypedSearchOutput("docker\ndocker-desktop\n", isCask: true, installedNames: ["cask:docker-desktop"])
+        #expect(caskPkgs.map(\.name) == ["docker", "docker-desktop"])
+        #expect(caskPkgs.allSatisfy { $0.isCask })
+        #expect(caskPkgs[0].isInstalled == false)
+        #expect(caskPkgs[1].isInstalled == true)
+    }
+
+    @Test("[MEDIUM & LOW] skipLibrarySubdirs sensitive dirs, Settings modal at height 12, pip protection/flag guard, and ScreenBuffer displayWidth")
+    func auditMediumAndLowFixesRegressions() async {
+        // MEDIUM-01: Sensitive Apple Library folders are excluded from AppPathsFetcher recursion
+        for dir in ["Notes", "Passwords", "VoiceMemos", "Health"] {
+            #expect(SearchConditions.skipLibrarySubdirs.contains(dir))
+        }
+
+        // MEDIUM-03: Settings modal renders cleanly at minimum terminal height 12
+        let shortBuf = ScreenBuffer(width: 60, height: 12)
+        TUIWidgets.drawSettingsModal(
+            into: shortBuf,
+            config: .default,
+            selectedRow: 0,
+            configPath: "\(homePath)/.config/mcl/config.json",
+            addingFolder: false,
+            folderDraft: ""
+        )
+        let renderedText = shortBuf.cells.map(\.text).joined()
+        #expect(renderedText.contains("Settings"))
+        #expect(renderedText.contains("Search Sensitivity"))
+
+        // MEDIUM-05: OrphanScanner does not keep Google SDK hidden when zero Google apps are installed
+        let noGoogleScanner = OrphanScanner(
+            installedApps: [],
+            sensitivity: .strict,
+            utilitiesApps: [],
+            steamGames: [],
+            mdfindAppPaths: [],
+            systemNames: [],
+            cliIndex: InstalledCLIIndex(exactNames: [], longFormattedNames: [])
+        )
+        #expect(!noGoogleScanner.shouldSkipCandidate(
+            name: "cctclearcutlogger",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Caches/cctclearcutlogger")
+        ))
+
+        // MEDIUM-08: DevScanner.uninstallPipPackages rejects flag-like names and protected PipPackageItems
+        let badArgRes = await DevScanner.uninstallPipPackages(["--help"])
+        #expect(!badArgRes.success)
+        let brewPip = PipPackageItem(
+            name: "requests",
+            version: "2.32.0",
+            location: "/opt/homebrew/lib/python3.13/site-packages",
+            isProtected: true,
+            protectionReason: "Homebrew"
+        )
+        let blockedPipRes = await DevScanner.uninstallPipPackages([brewPip])
+        #expect(!blockedPipRes.success)
+
+        // LOW-01: ScreenBuffer.displayWidth treats ⌘/⌥/⏎ as width 1, ⌚ as width 2, and ZWSP/BOM as width 0
+        #expect(ScreenBuffer.displayWidth(of: "⌘") == 1)
+        #expect(ScreenBuffer.displayWidth(of: "⌥") == 1)
+        #expect(ScreenBuffer.displayWidth(of: "⏎") == 1)
+        #expect(ScreenBuffer.displayWidth(of: "⌚") == 2)
+        #expect(ScreenBuffer.displayWidth(of: "\u{200B}") == 0)
+        #expect(ScreenBuffer.displayWidth(of: "\u{FEFF}") == 0)
+    }
+
+    @Test("ReleaseVerification validates GitHub HTTPS URLs, SemVer 2.0.0 ordering, and SHA-256 checksum formats")
+    func releaseVerificationSafety() {
+        // 1. HTTPS GitHub download URL allowlist
+        #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl-arm64")!))
+        #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/123")!))
+        #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://release-assets.githubusercontent.com/abc")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "http://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl-arm64")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://github.com.evil.example/mcl-arm64")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://evilgithubusercontent.com/mcl-arm64")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "file:///tmp/mcl-arm64")!))
+
+        // 2. SemVer 2.0.0 precedence
+        #expect(ReleaseVerification.isNewer(latest: "v1.8", current: "1.7") == true)
+        #expect(ReleaseVerification.isNewer(latest: "1.10", current: "1.9") == true)
+        #expect(ReleaseVerification.isNewer(latest: "1.7.0", current: "1.7") == false)
+        #expect(ReleaseVerification.isNewer(latest: "1.7", current: "1.8") == false)
+        #expect(ReleaseVerification.isNewer(latest: "1.8.0", current: "1.8.0-beta.2") == true)
+        #expect(ReleaseVerification.isNewer(latest: "1.8.0-beta.2", current: "1.8.0") == false)
+        #expect(ReleaseVerification.isNewer(latest: "1.8.0-beta.10", current: "1.8.0-beta.2") == true)
+        #expect(ReleaseVerification.isNewer(latest: "1.8.0+build.42", current: "1.8.0+build.1") == false)
+        #expect(ReleaseVerification.isNewer(latest: "not-a-version", current: "1.7") == false)
+
+        // 3. SHA-256 checksum parsing (single-hash, shasum binary `*`, path prefix, multi-line checksums.txt, malformed)
+        let validHex = String(repeating: "a1", count: 32)
+        let upperHex = String(repeating: "B2", count: 32)
+        let otherHex = String(repeating: "c3", count: 32)
+
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex)\n", assetName: "mcl-arm64") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(upperHex)  mcl-arm64\n", assetName: "mcl-arm64") == upperHex.lowercased())
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex) *mcl-arm64\n", assetName: "mcl-arm64") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex)  dist/mcl-arm64\n", assetName: "mcl-arm64") == validHex)
+
+        let multiLine = """
+        \(otherHex)  other-binary
+        \(validHex)  mcl-arm64
+        """
+        #expect(ReleaseVerification.extractExpectedSHA256(from: multiLine, assetName: "mcl-arm64") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: multiLine, assetName: "missing-asset") == nil)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "deadbeef  mcl-arm64\n", assetName: "mcl-arm64") == nil)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "", assetName: "mcl-arm64") == nil)
+    }
+
+    @Test("Enhanced mode includes company & TeamID matching, keeps Google Shared SDK protected, and Settings draws Strict / Enhanced toggle")
+    func mergedEnhancedModeAndSettingsToggle() {
+        #expect(SearchSensitivityLevel.allCases == [.strict, .enhanced])
+        #expect(SearchSensitivityLevel.strict.next() == .enhanced)
+        #expect(SearchSensitivityLevel.enhanced.next() == .strict)
+
+        // 1. Enhanced matches non-shared company & TeamID while Strict does not
+        let indieApp = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/NovaPad.app"),
+            bundleIdentifier: "com.acmeworks.novapad",
+            appName: "NovaPad",
+            appVersion: "1.0",
+            teamIdentifier: "ZX98CV76BN"
+        )
+        let strictFetcher = AppPathsFetcher(appInfo: indieApp, allApps: [indieApp], sensitivity: .strict, steamGames: [])
+        let enhancedFetcher = AppPathsFetcher(appInfo: indieApp, allApps: [indieApp], sensitivity: .enhanced, steamGames: [])
+
+        let companyURL = URL(fileURLWithPath: "\(homePath)/Library/Caches/acmeworks-shared")
+        let teamURL = URL(fileURLWithPath: "\(homePath)/Library/Group Containers/ZX98CV76BN.sync")
+        #expect(strictFetcher.matchReasonForApp(normalizedItemName: "acmeworksshared", scannedItemURL: companyURL) == nil)
+        #expect(enhancedFetcher.matchReasonForApp(normalizedItemName: "acmeworksshared", scannedItemURL: companyURL) == "company")
+        #expect(strictFetcher.matchReasonForApp(normalizedItemName: "zx98cv76bnsync", scannedItemURL: teamURL) == nil)
+        #expect(enhancedFetcher.matchReasonForApp(normalizedItemName: "zx98cv76bnsync", scannedItemURL: teamURL) == "TeamID")
+
+        // 2. OrphanScanner always keeps Google Shared SDK protected in Enhanced when a Google app is installed
+        let chrome = AppInfo(
+            path: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            appVersion: "130.0"
+        )
+        let enhancedOrphans = OrphanScanner(
+            installedApps: [chrome],
+            sensitivity: .enhanced,
+            utilitiesApps: [],
+            steamGames: [],
+            mdfindAppPaths: [],
+            systemNames: [],
+            cliIndex: InstalledCLIIndex(exactNames: [], longFormattedNames: [])
+        )
+        #expect(enhancedOrphans.shouldSkipCandidate(
+            name: "cctclearcutlogger",
+            url: URL(fileURLWithPath: "\(homePath)/Library/Caches/cctclearcutlogger")
+        ))
+
+        // 3. Settings modal renders "Strict / Enhanced" with active option in cyan bold and inactive in muted
+        func findCellStyle(in buf: ScreenBuffer, forSubstring sub: String) -> CellStyle? {
+            for y in 0..<buf.height {
+                let rowStart = y * buf.width
+                let rowText = buf.cells[rowStart..<(rowStart + buf.width)].map(\.text).joined()
+                if let range = rowText.range(of: sub) {
+                    let col = rowText.distance(from: rowText.startIndex, to: range.lowerBound)
+                    return buf.cells[rowStart + col].style
+                }
+            }
+            return nil
+        }
+
+        let strictBuf = ScreenBuffer(width: 72, height: 16)
+        TUIWidgets.drawSettingsModal(
+            into: strictBuf,
+            config: MclConfig(searchSensitivity: .strict),
+            selectedRow: 0,
+            configPath: "\(homePath)/.config/mcl/config.json",
+            addingFolder: false,
+            folderDraft: ""
+        )
+        let sStrict = findCellStyle(in: strictBuf, forSubstring: "Strict")
+        let sEnhanced = findCellStyle(in: strictBuf, forSubstring: "Enhanced")
+        #expect(sStrict?.fg == Theme.cyan && sStrict?.bold == true)
+        #expect(sEnhanced?.fg == Theme.muted && sEnhanced?.bold == false)
+
+        let enhBuf = ScreenBuffer(width: 72, height: 16)
+        TUIWidgets.drawSettingsModal(
+            into: enhBuf,
+            config: MclConfig(searchSensitivity: .enhanced),
+            selectedRow: 0,
+            configPath: "\(homePath)/.config/mcl/config.json",
+            addingFolder: false,
+            folderDraft: ""
+        )
+        let eStrict = findCellStyle(in: enhBuf, forSubstring: "Strict")
+        let eEnhanced = findCellStyle(in: enhBuf, forSubstring: "Enhanced")
+        #expect(eStrict?.fg == Theme.muted && eStrict?.bold == false)
+        #expect(eEnhanced?.fg == Theme.cyan && eEnhanced?.bold == true)
     }
 }
 

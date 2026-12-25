@@ -11,11 +11,7 @@ public enum KeyEvent: Equatable, Sendable {
     case tab
     case backTab
     case escape
-    case ctrlC
     case backspace
-    case delete
-    case pageUp
-    case pageDown
     case home
     case end
     case char(Character)
@@ -39,7 +35,6 @@ public enum InputReader {
         }
 
         switch first {
-        case 0x03: return .ctrlC
         case 0x09: return .tab
         case 0x0D, 0x0A: return .enter
         case 0x20: return .space
@@ -123,19 +118,13 @@ public enum InputReader {
                     if b >= 0x40 && b <= 0x7E {
                         break
                     }
-                    if seq.count > 12 { break }
+                    if seq.count > 64 { break }
                 }
                 switch seq {
                 case [UInt8(ascii: "1"), UInt8(ascii: "~")], [UInt8(ascii: "7"), UInt8(ascii: "~")]:
                     return .home
-                case [UInt8(ascii: "3"), UInt8(ascii: "~")]:
-                    return .delete
                 case [UInt8(ascii: "4"), UInt8(ascii: "~")], [UInt8(ascii: "8"), UInt8(ascii: "~")]:
                     return .end
-                case [UInt8(ascii: "5"), UInt8(ascii: "~")]:
-                    return .pageUp
-                case [UInt8(ascii: "6"), UInt8(ascii: "~")]:
-                    return .pageDown
                 default:
                     return nil
                 }

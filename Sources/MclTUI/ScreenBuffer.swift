@@ -298,9 +298,17 @@ public final class ScreenBuffer {
         guard let first = ch.unicodeScalars.first else { return 0 }
         let v = first.value
         if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) { return 0 }
+        // Zero-width spaces, joiners, variation selectors, and BOM
+        if (v >= 0x200B && v <= 0x200D) || v == 0x2060 || (v >= 0xFE00 && v <= 0xFE0F) || v == 0xFEFF {
+            return 0
+        }
         // Emoji, flags & wide pictographs
         if v >= 0x1F000 && v <= 0x1FAFF { return 2 }
-        if v >= 0x2300 && v <= 0x23FF { return 2 }
+        // Only East-Asian-Wide symbols in U+2300..U+23FF (keep ⌘, ⌥, ⏎ etc. as width 1)
+        if v == 0x231A || v == 0x231B || v == 0x2329 || v == 0x232A
+            || (v >= 0x23E9 && v <= 0x23F3) || (v >= 0x23F8 && v <= 0x23FA) {
+            return 2
+        }
         if v == 0x2705 || v == 0x2728 || v == 0x274C || v == 0x274E
             || (v >= 0x2753 && v <= 0x2755) || v == 0x2757
             || v == 0x2B50 || v == 0x2B55 {
@@ -383,7 +391,10 @@ public final class ScreenRenderer {
         guard changedRows > 0 else { return }
 
         out += "\u{1B}[0m\u{1B}[?2026l"
-        terminal.writeRaw(out)
+        guard terminal.writeRawIfActive(out) else {
+            previous = nil
+            return
+        }
 
         // Reuse previous buffer in-place when dimensions match
         if let prev = previous, prev.width == current.width, prev.height == current.height {

@@ -16,7 +16,7 @@ extension AppController {
 
     private static let globalControlHints: [ControlHint] = [
         ControlHint("Tab / Shift+Tab", "Switch tabs"),
-        ControlHint("↑↓ / j k", "Move cursor"),
+        ControlHint("↑↓", "Move cursor"),
         ControlHint("Space", "Toggle selection"),
         ControlHint("a", "Select / deselect all safe items"),
         ControlHint("r", "Refresh current tab"),
@@ -194,19 +194,18 @@ extension AppController {
             isBusy: state.isBusy,
             busyText: state.busyText,
             tick: tick,
-            showBusySpinner: state.activeTab != .homebrew
+            showBusySpinner: true
         )
 
         renderer.flush(buf, to: terminal, forceFull: forceFull)
     }
 
     private func buildTabRenderData(visibleRange: Range<Int>) -> TabRenderData {
-        let sensitivity = ConfigStore.shared.current.searchSensitivity.displayName
         switch state.activeTab {
-        case .apps: return buildAppsRenderData(sensitivity: sensitivity, visibleRange: visibleRange)
+        case .apps: return buildAppsRenderData(visibleRange: visibleRange)
         case .homebrew: return buildHomebrewRenderData(visibleRange: visibleRange)
-        case .orphaned: return buildOrphanedRenderData(sensitivity: sensitivity, visibleRange: visibleRange)
-        case .dev: return buildDevRenderData(sensitivity: sensitivity, visibleRange: visibleRange)
+        case .orphaned: return buildOrphanedRenderData(visibleRange: visibleRange)
+        case .dev: return buildDevRenderData(visibleRange: visibleRange)
         case .plugins: return buildPluginsRenderData(visibleRange: visibleRange)
         case .pkgs: return buildPkgsRenderData(visibleRange: visibleRange)
         case .services: return buildServicesRenderData(visibleRange: visibleRange)
@@ -215,8 +214,8 @@ extension AppController {
 
     private func drawBrewDetailModal(into buf: ScreenBuffer, pkg: BrewPackage) {
         let boxW = min(buf.width - 6, 76)
-        let boxH = min(buf.height - 6, 16)
-        guard boxW >= 40, boxH >= 10 else { return }
+        let boxH = min(buf.height - 2, 16)
+        guard boxW >= 40, boxH >= 8 else { return }
         let x = (buf.width - boxW) / 2
         let y = (buf.height - boxH) / 2
         let bg = Theme.surfaceBg

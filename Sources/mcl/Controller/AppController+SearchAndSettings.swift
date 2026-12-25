@@ -6,7 +6,7 @@ extension AppController {
     func handleSearchFilterInput(_ key: KeyEvent) {
         let viewportH = listGeometry(for: terminal.currentSize().height).height
         switch key {
-        case .escape, .ctrlC:
+        case .escape:
             state.resetFilter()
             state.currentCursor = 0
             state.currentScroll = 0
@@ -51,9 +51,9 @@ extension AppController {
         }
     }
 
-    func handleInlineInput(_ key: KeyEvent, mode: InlineInputPurpose) async {
+    func handleInlineInput(_ key: KeyEvent, mode: InlineInputPurpose) {
         switch key {
-        case .escape, .ctrlC:
+        case .escape:
             state.activeInput = nil
             state.inputDraft = ""
         case .enter:
@@ -67,13 +67,14 @@ extension AppController {
                     state.brewCatalogQuery = draft
                     state.cursors[.homebrew] = 0
                     state.scrolls[.homebrew] = 0
-                    await runBrewCatalogSearch(query: draft)
+                    runBrewCatalogSearch(query: draft)
                 }
             case .brewAddTap:
                 if !draft.isEmpty {
-                    await runBusy("Adding tap \(draft)... (this may take a while)") {
+                    runBusy("Adding tap \(draft)... (this may take a while)") {
                         let res = await HomebrewService.addTap(draft)
                         self.state.setStatus(res.message, isError: !res.success)
+                        guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                         if res.success {
                             self.state.brewTaps = await HomebrewService.listTaps()
                         }
@@ -124,7 +125,7 @@ extension AppController {
 
     func handleHelpKey(_ key: KeyEvent) {
         switch key {
-        case .escape, .ctrlC, .char("h"), .char("H"), .char("q"), .char("Q"):
+        case .escape, .char("h"), .char("H"), .char("q"), .char("Q"):
             state.showHelp = false
         default:
             break
@@ -133,12 +134,12 @@ extension AppController {
 
     func handleSettingsKey(_ key: KeyEvent) {
         switch key {
-        case .escape, .ctrlC, .char("s"), .char("S"), .char("q"), .char("Q"):
+        case .escape, .char("s"), .char("S"), .char("q"), .char("Q"):
             state.showSettings = false
             triggerLoadForCurrentTab(force: false)
-        case .up, .char("k"):
+        case .up:
             state.settingsCursor = max(0, state.settingsCursor - 1)
-        case .down, .char("j"):
+        case .down:
             state.settingsCursor = min(3, state.settingsCursor + 1)
         case .space, .enter:
             switch state.settingsCursor {
@@ -163,7 +164,7 @@ extension AppController {
             default:
                 break
             }
-        case .backspace, .delete:
+        case .char("d"), .char("D"):
             if state.settingsCursor == 3 {
                 let folders = ConfigStore.shared.current.customAppFolders
                 guard folders.count > 1, let lastFolder = folders.last else {

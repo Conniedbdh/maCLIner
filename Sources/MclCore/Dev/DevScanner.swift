@@ -688,10 +688,29 @@ public enum DevScanner {
     }
 
     public static func uninstallPipPackages(
+        _ items: [PipPackageItem],
+        allowBreakSystemPackages: Bool = false
+    ) async -> (success: Bool, output: String) {
+        guard !items.isEmpty else { return (true, "") }
+        let blocked = items.filter { pipProtectionReason(name: $0.name, location: $0.location) != nil }
+        if !blocked.isEmpty {
+            return (false, "Refused to uninstall protected Python package(s): \(blocked.map(\.name).joined(separator: ", "))")
+        }
+        return await uninstallPipPackages(items.map(\.name), allowBreakSystemPackages: allowBreakSystemPackages)
+    }
+
+    public static func uninstallPipPackages(
         _ names: [String],
         allowBreakSystemPackages: Bool = false
     ) async -> (success: Bool, output: String) {
         guard !names.isEmpty else { return (true, "") }
+        let invalid = names.filter {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty || t.hasPrefix("-")
+        }
+        if !invalid.isEmpty {
+            return (false, "Invalid Python package name(s)")
+        }
         let blocked = names.filter { pipProtectionReason(name: $0, location: "") != nil }
         if !blocked.isEmpty {
             return (false, "Refused to uninstall protected Python package(s): \(blocked.joined(separator: ", "))")

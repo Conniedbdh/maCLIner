@@ -93,7 +93,7 @@ extension AppController {
         startAppDetailScan(for: app)
     }
 
-    func handleAppsDeleteAction() async {
+    func handleAppsDeleteAction() {
         if let app = state.activeAppDetail {
             let selectedFiles = deduplicateBatchRelatedFiles(
                 state.appDetailFiles.filter { state.appDetailSelectedIds.contains($0.id) && !$0.isProtected }
@@ -105,22 +105,26 @@ extension AppController {
             let runningWarn = (removingAppBundle && app.isRunning) ? "⚠ RUNNING (\(safeAppName)) — " : ""
             requestConfirm(message: "\(runningWarn)Move \(selectedFiles.count) file(s) (\(formatBytes(totalSize))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Moving \(safeAppName) files to Trash...") {
+                self.runBusy("Moving \(safeAppName) files to Trash...") {
                     let urls = selectedFiles.map(\.url)
                     let hasReceipts = urls.contains {
                         let lower = $0.path.lowercased()
                         return lower.hasPrefix("/private/var/db/receipts/") || lower.hasPrefix("/var/db/receipts/")
                     }
-                    if removingAppBundle {
-                        AppScanner.terminateRunningAppAndWait(bundlePath: app.path.path)
-                    }
-                    let preCmd = prepareLaunchServiceBootout(for: urls)
-                    let res = TrashManager.shared.moveToTrash(
-                        urls: urls,
-                        bundleName: app.appName,
-                        preCommand: preCmd,
-                        allowThirdPartyPkgReceipts: hasReceipts
-                    )
+                    let appPath = app.path.path
+                    let appName = app.appName
+                    let res = await Task.detached(priority: .userInitiated) {
+                        if removingAppBundle {
+                            AppScanner.terminateRunningAppAndWait(bundlePath: appPath)
+                        }
+                        let preCmd = prepareLaunchServiceBootout(for: urls)
+                        return TrashManager.shared.moveToTrash(
+                            urls: urls,
+                            bundleName: appName,
+                            preCommand: preCmd,
+                            allowThirdPartyPkgReceipts: hasReceipts
+                        )
+                    }.value
                     self.redrawIfNeeded()
                     let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
                     if !trashedKeys.isEmpty {
@@ -129,6 +133,7 @@ extension AppController {
                         self.state.servicesLoaded = false
                         if hasReceipts { self.state.pkgsLoaded = false }
                     }
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     if removingAppBundle {
                         let appBundleRemoved = res.success || trashedKeys.contains(app.path.standardizedFileURL.path.lowercased())
                         if appBundleRemoved {
@@ -137,12 +142,14 @@ extension AppController {
                             }
                             self.state.pkgsLoaded = false
                             if app.cask != nil { self.state.brewLoaded = false }
+                            self.state.selectedAppIds.remove(app.id)
                             if res.success {
                                 self.state.setStatus("Moved \(res.trashedCount) file(s) of \(safeAppName) to Trash ✓")
                             } else {
                                 self.state.setStatus("Moved \(res.trashedCount) file(s); failed: \(res.error ?? "Trash error")", isError: true)
                             }
                             self.exitDrillDown()
+                            guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                             await self.loadApps(force: true)
                         } else {
                             self.state.setStatus(res.error ?? "Trash failed", isError: true)
@@ -170,16 +177,19 @@ extension AppController {
             let targets = selectedOrFocusedApps()
             guard !targets.isEmpty else { return }
             let appsSnapshot = state.apps
-            await runBusy("Scanning related files for \(targets.count) app(s)...") {
+            runBusy("Scanning related files for \(targets.count) app(s)...") {
                 let steamGames = await SystemInventoryCache.shared.steamGames()
+                guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                 let allFiles: [AppRelatedFile] = await Task.detached(priority: .userInitiated) {
                     var collected: [AppRelatedFile] = []
                     for app in targets {
+                        if Task.isCancelled { break }
                         let fetcher = AppPathsFetcher(appInfo: app, allApps: appsSnapshot, steamGames: steamGames)
                         collected.append(contentsOf: await fetcher.findRelatedFiles())
                     }
                     return collected
                 }.value
+                guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                 let safeFiles = deduplicateBatchRelatedFiles(allFiles.filter { !$0.isProtected })
                 guard !safeFiles.isEmpty else {
                     self.state.setStatus("No removable files found", isError: true)
@@ -197,27 +207,32 @@ extension AppController {
                 let runningWarn = runningCount > 0 ? "⚠ RUNNING (\(runningCount)) — " : ""
                 self.requestConfirm(message: "\(runningWarn)Move \(safeFiles.count) file(s) (\(formatBytes(totalBytes))) for \(appLabel) to Trash? [y/n]") { [weak controller = self] in
                     guard let self = controller else { return }
-                    await self.runBusy("Removing \(targets.count) app(s)...") {
-                        for app in targets {
-                            AppScanner.terminateRunningAppAndWait(bundlePath: app.path.path)
-                        }
+                    self.runBusy("Removing \(targets.count) app(s)...") {
                         let urls = safeFiles.map(\.url)
                         let hasReceipts = urls.contains {
                             let lower = $0.path.lowercased()
                             return lower.hasPrefix("/private/var/db/receipts/") || lower.hasPrefix("/var/db/receipts/")
                         }
-                        let preCmd = prepareLaunchServiceBootout(for: urls)
-                        let res = TrashManager.shared.moveToTrash(
-                            urls: urls,
-                            bundleName: targets.count == 1 ? targets[0].appName : "Apps(\(targets.count))",
-                            preCommand: preCmd,
-                            allowThirdPartyPkgReceipts: hasReceipts
-                        )
+                        let bundlePaths = targets.map(\.path.path)
+                        let bundleName = targets.count == 1 ? targets[0].appName : "Apps(\(targets.count))"
+                        let res = await Task.detached(priority: .userInitiated) {
+                            for path in bundlePaths {
+                                AppScanner.terminateRunningAppAndWait(bundlePath: path)
+                            }
+                            let preCmd = prepareLaunchServiceBootout(for: urls)
+                            return TrashManager.shared.moveToTrash(
+                                urls: urls,
+                                bundleName: bundleName,
+                                preCommand: preCmd,
+                                allowThirdPartyPkgReceipts: hasReceipts
+                            )
+                        }.value
                         self.redrawIfNeeded()
                         if res.success || res.trashedCount > 0 {
                             let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
                             if ConfigStore.shared.current.brewCleanupOnAppUninstall {
                                 for app in targets where trashedKeys.contains(app.path.standardizedFileURL.path.lowercased()) {
+                                    if Task.isCancelled || self.terminal.shouldTerminate() { break }
                                     if let cask = app.cask { await HomebrewService.cleanupCaskMetadata(caskName: cask) }
                                 }
                             }
@@ -232,6 +247,7 @@ extension AppController {
                             } else {
                                 self.state.setStatus("Moved \(res.trashedCount) file(s); failed: \(res.error ?? "Trash error")", isError: true)
                             }
+                            guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                             await self.loadApps(force: true)
                         } else {
                             self.state.setStatus(res.error ?? "Trash failed", isError: true)
@@ -253,7 +269,7 @@ extension AppController {
         return []
     }
 
-    func buildAppsRenderData(sensitivity: String, visibleRange: Range<Int>) -> TabRenderData {
+    func buildAppsRenderData(visibleRange: Range<Int>) -> TabRenderData {
         if let app = state.activeAppDetail {
             let files = state.appDetailFiles
             let selSize = files.filter { state.appDetailSelectedIds.contains($0.id) }.reduce(Int64(0)) { $0 + $1.size }
@@ -276,7 +292,7 @@ extension AppController {
                 )
             }
             return TabRenderData(
-                leftInfo: "← \(safeAppName)\(runningTag) (\(safeBundleId)) · \(sensitivity)",
+                leftInfo: "← \(safeAppName)\(runningTag) (\(safeBundleId))",
                 rightInfo: "\(state.appDetailSelectedIds.count)/\(files.count) selected · \(formatBytes(selSize))",
                 rows: rows,
                 isLoading: state.appDetailLoading,
@@ -286,7 +302,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("Esc / ←", "Back to Apps list"),
                     ControlHint("Enter / Space", "Toggle file selection"),
-                    ControlHint("d / Backspace", "Move selected files to Trash")
+                    ControlHint("d", "Move selected files to Trash")
                 ]
             )
         } else {
@@ -325,7 +341,7 @@ extension AppController {
             }
             let countLabel = state.filterQuery.isEmpty ? "\(indices.count) apps" : "\(indices.count)/\(state.apps.count) apps"
             return TabRenderData(
-                leftInfo: "\(countLabel) · Mode: \(sensitivity)",
+                leftInfo: countLabel,
                 rightInfo: "Total: \(formatBytes(totalSize))",
                 rows: rows,
                 isLoading: state.appsLoading,
@@ -335,7 +351,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("/", "Filter apps"),
                     ControlHint("Enter / →", "Inspect related files"),
-                    ControlHint("d / Backspace", "Uninstall selected app(s) to Trash")
+                    ControlHint("d", "Uninstall selected app(s) to Trash")
                 ]
             )
         }

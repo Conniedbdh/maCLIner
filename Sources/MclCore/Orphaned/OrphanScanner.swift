@@ -241,7 +241,6 @@ public final class OrphanScanner: Sendable {
         self.cachedSteamGames = resolvedSteamGames.map { Self.buildCachedSteamGame($0) }
 
         self.hasGoogleInstalled = allKnownApps.contains { $0.bundleIdentifier.lowercased().contains("com.google.") }
-            || FileManager.default.fileExists(atPath: "\(homePath)/Library/Application Support/Google")
         self.systemNames = systemNames ?? Self.buildSystemNames()
         self.cliIndex = cliIndex ?? Self.buildCLIIndex()
     }
@@ -414,7 +413,7 @@ public final class OrphanScanner: Sendable {
             return true
         }
 
-        if sensitivity != .deep && hasGoogleInstalled && isGoogleSharedSDK(name: effectiveName) {
+        if hasGoogleInstalled && isGoogleSharedSDK(name: effectiveName) {
             return true
         }
 

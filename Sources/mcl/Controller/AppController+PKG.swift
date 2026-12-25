@@ -22,33 +22,6 @@ extension AppController {
         await scans.wait(.pkgs)
     }
 
-    func handlePkgsKey(_ key: KeyEvent) {
-        if key == .char("f") || key == .char("F"), state.activePkgDetail == nil {
-            let list = state.pkgs
-            guard let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
-                  list.indices.contains(idx) else { return }
-            let pkg = list[idx]
-            guard !pkg.isProtected else {
-                state.setStatus("Blocked: [🔒 self] protected package", isError: true)
-                return
-            }
-            let safeName = sanitizeDisplayName(pkg.displayName)
-            requestConfirm(message: "Forget PKG receipt '\(safeName)' (move to Trash)? [y/n]") { [weak self] in
-                guard let self else { return }
-                await self.runBusy("Forgetting \(safeName)...") {
-                    let res = await PKGManager.forgetPackage(pkg)
-                    self.redrawIfNeeded()
-                    self.state.setStatus(res.success ? "Forgot \(safeName)" : (res.error ?? "Forget failed"), isError: !res.success)
-                    if res.success {
-                        await SystemInventoryCache.shared.invalidateUserInventory()
-                        self.state.pkgs.removeAll { $0.packageId == pkg.packageId }
-                        self.clampCursor(for: .pkgs, count: self.currentVisibleRowCount())
-                    }
-                }
-            }
-        }
-    }
-
     func togglePkgsSelectionAtCursor() {
         let cur = state.currentCursor
         if state.activePkgDetail != nil {
@@ -122,7 +95,7 @@ extension AppController {
         startPkgBomScan(for: pkg)
     }
 
-    func handlePkgsDeleteAction() async {
+    func handlePkgsDeleteAction() {
         if let pkg = state.activePkgDetail {
             guard !pkg.isProtected else {
                 state.setStatus("Blocked: [🔒 self] protected PKG", isError: true)
@@ -135,7 +108,7 @@ extension AppController {
                 : "Move \(files.count) file(s) + PKG receipt '\(safeName)' to Trash? [y/n]"
             requestConfirm(message: promptMsg) { [weak self] in
                 guard let self else { return }
-                await self.runBusy(files.isEmpty ? "Forgetting \(safeName)..." : "Uninstalling PKG \(safeName)...") {
+                self.runBusy(files.isEmpty ? "Forgetting \(safeName)..." : "Uninstalling PKG \(safeName)...") {
                     let res = files.isEmpty
                         ? await PKGManager.forgetPackage(pkg)
                         : await PKGManager.uninstallPackage(pkg, selectedFiles: files)
@@ -147,6 +120,7 @@ extension AppController {
                     if res.success {
                         await SystemInventoryCache.shared.invalidateUserInventory()
                         self.state.pkgs.removeAll { $0.packageId == pkg.packageId }
+                        self.state.selectedPkgIds.remove(pkg.id)
                         if !files.isEmpty {
                             self.state.appsLoaded = false
                             self.state.orphansLoaded = false
@@ -167,17 +141,19 @@ extension AppController {
                 }
                 return
             }
-            await runBusy("Preparing uninstall for \(targets.count) PKG(s)...") {
+            runBusy("Preparing uninstall for \(targets.count) PKG(s)...") {
                 async let appleTask = SystemInventoryCache.shared.appleBOMIndex()
                 async let thirdPartyTask = SystemInventoryCache.shared.thirdPartyBOMIndex()
                 let (applePaths, thirdPartyIndex) = await (appleTask, thirdPartyTask)
+                guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                 var remainingThirdPartyIndex = thirdPartyIndex
                 let targetIds = Set(targets.map(\.packageId))
 
-                var pkgFiles: [(pkg: PKGInfo, existingFiles: [String])] = []
+                var pkgFiles: [(pkg: PKGInfo, existingFiles: [String], allExistingKeys: [String])] = []
                 var totalFiles = 0
                 var keptSharedKeys = Set<String>()
                 for pkg in targets {
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     let bom = await PKGManager.loadBOMFiles(for: pkg)
                     let existing: [String] = await Task.detached(priority: .userInitiated) {
                         let fm = FileManager.default
@@ -189,8 +165,11 @@ extension AppController {
                         sharedBOMIndex: remainingThirdPartyIndex,
                         appleBOMPaths: applePaths
                     )
+                    var existingKeys: [String] = []
+                    existingKeys.reserveCapacity(existing.count)
                     for file in existing {
                         let key = PKGManager.canonicalBOMPathKey(file)
+                        existingKeys.append(key)
                         if applePaths.contains(key)
                             || thirdPartyIndex[key]?.contains(where: { !targetIds.contains($0) }) == true {
                             keptSharedKeys.insert(key)
@@ -198,8 +177,9 @@ extension AppController {
                         remainingThirdPartyIndex[key]?.remove(pkg.packageId)
                     }
                     totalFiles += unshared.count
-                    pkgFiles.append((pkg, unshared))
+                    pkgFiles.append((pkg, unshared, existingKeys))
                 }
+                guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                 let names = targets.map(\.displayName).joined(separator: ", ")
                 let sharedNote = keptSharedKeys.isEmpty ? "" : " (\(keptSharedKeys.count) shared kept)"
                 let promptMsg = totalFiles > 0
@@ -207,20 +187,32 @@ extension AppController {
                     : "No unshared files to remove\(sharedNote). Forget PKG receipt(s) (\(names)) to Trash? [y/n]"
                 self.requestConfirm(message: promptMsg) { [weak controller = self] in
                     guard let self = controller else { return }
-                    await self.runBusy("Uninstalling \(targets.count) PKG(s)...") {
+                    self.runBusy("Uninstalling \(targets.count) PKG(s)...") {
                         var okCount = 0
                         var lastErr: String? = nil
+                        var activeThirdPartyIndex = thirdPartyIndex
                         for entry in pkgFiles {
+                            if Task.isCancelled || self.terminal.shouldTerminate() { break }
                             let res = entry.existingFiles.isEmpty
                                 ? await PKGManager.forgetPackage(entry.pkg)
-                                : await PKGManager.uninstallPackage(entry.pkg, selectedFiles: entry.existingFiles)
+                                : await PKGManager.uninstallPackage(
+                                    entry.pkg,
+                                    selectedFiles: entry.existingFiles,
+                                    sharedBOMIndex: activeThirdPartyIndex,
+                                    appleBOMPaths: applePaths
+                                )
                             if res.success {
                                 okCount += 1
                                 self.state.pkgs.removeAll { $0.packageId == entry.pkg.packageId }
-                                await SystemInventoryCache.shared.invalidateUserInventory()
+                                for key in entry.allExistingKeys {
+                                    activeThirdPartyIndex[key]?.remove(entry.pkg.packageId)
+                                }
                             } else {
                                 lastErr = res.error
                             }
+                        }
+                        if okCount > 0 {
+                            await SystemInventoryCache.shared.invalidateUserInventory()
                         }
                         self.redrawIfNeeded()
                         self.state.selectedPkgIds.removeAll()
@@ -272,12 +264,12 @@ extension AppController {
                 rows: rows,
                 isLoading: state.pkgBomLoading,
                 loadingMsg: "Reading BOM files for \(sanitizeDisplayName(pkg.displayName))...",
-                emptyMsg: "No existing files on disk (press Esc, then 'f' to forget receipt).",
+                emptyMsg: "No existing files on disk (press 'd' to forget receipt).",
                 contextTitle: "PKGs · BOM",
                 contextualHints: [
                     ControlHint("Esc / ←", "Back to PKGs list"),
                     ControlHint("Enter / Space", "Toggle file selection"),
-                    ControlHint("d / Backspace", "Uninstall selected files + receipt")
+                    ControlHint("d", "Uninstall selected files + receipt")
                 ]
             )
         } else {
@@ -313,8 +305,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("/", "Filter PKG receipts"),
                     ControlHint("Enter / →", "Inspect BOM files"),
-                    ControlHint("f", "Forget PKG receipt only"),
-                    ControlHint("d / Backspace", "Uninstall files & receipt to Trash")
+                    ControlHint("d", "Uninstall files & receipt to Trash")
                 ]
             )
         }

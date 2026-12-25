@@ -14,6 +14,7 @@ public actor SystemInventoryCache {
     internal var steamGamesCache: [SteamGameInfo]?
     internal var mdfindAppPathsCache: [String]?
     internal var cliIndexCache: InstalledCLIIndex?
+    internal var utilitiesAppsCache: [AppInfo]?
     internal var thirdPartyBOMIndexCache: [String: [String: Set<String>]] = [:]
 
     // Single-flight in-flight tasks (prevents duplicate concurrent work across actor reentrancy)
@@ -23,6 +24,7 @@ public actor SystemInventoryCache {
     private var steamGamesTask: Task<[SteamGameInfo], Never>?
     private var mdfindTask: Task<[String], Never>?
     private var cliIndexTask: Task<InstalledCLIIndex, Never>?
+    private var utilitiesAppsTask: Task<[AppInfo], Never>?
     private var thirdPartyBOMTasks: [String: Task<[String: Set<String>], Never>] = [:]
 
     internal var steamGamesLoader: @Sendable () -> [SteamGameInfo] = {
@@ -115,6 +117,24 @@ public actor SystemInventoryCache {
         return computed
     }
 
+    public func utilitiesApps() async -> [AppInfo] {
+        if let cached = utilitiesAppsCache { return cached }
+        if Task.isCancelled { return [] }
+        if let inflight = utilitiesAppsTask { return await inflight.value }
+        let gen = userInventoryGeneration
+        let task = Task.detached(priority: .userInitiated) {
+            AppScanner.scanReferenceApps()
+        }
+        utilitiesAppsTask = task
+        let computed = await task.value
+        if userInventoryGeneration == gen {
+            utilitiesAppsTask = nil
+            guard !Task.isCancelled && !task.isCancelled else { return computed }
+            utilitiesAppsCache = computed
+        }
+        return computed
+    }
+
     public func thirdPartyBOMIndex(volume: String = "/") async -> [String: Set<String>] {
         let key = normalizeAbsolutePath(volume) ?? volume
         if let cached = thirdPartyBOMIndexCache[key] { return cached }
@@ -138,16 +158,19 @@ public actor SystemInventoryCache {
         steamGamesCache = nil
         mdfindAppPathsCache = nil
         cliIndexCache = nil
+        utilitiesAppsCache = nil
         thirdPartyBOMIndexCache.removeAll()
         steamGamesTask?.cancel()
         mdfindTask?.cancel()
         cliIndexTask?.cancel()
+        utilitiesAppsTask?.cancel()
         for task in thirdPartyBOMTasks.values {
             task.cancel()
         }
         steamGamesTask = nil
         mdfindTask = nil
         cliIndexTask = nil
+        utilitiesAppsTask = nil
         thirdPartyBOMTasks.removeAll()
     }
 }

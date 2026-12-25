@@ -52,16 +52,17 @@ extension AppController {
         await scans.wait(.homebrew)
     }
 
-    func runBrewCatalogSearch(query: String) async {
-        await runBusy("Searching Homebrew for '\(query)'...") {
+    func runBrewCatalogSearch(query: String) {
+        runBusy("Searching Homebrew for '\(query)'...") {
             let installedIds = Set(self.state.brewPackages.map(\.id))
             let results = await HomebrewService.searchCatalog(query: query, installedNames: installedIds)
+            guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
             self.state.brewCatalogResults = results
             self.state.setStatus("Found \(results.count) Homebrew result(s) for '\(query)'")
         }
     }
 
-    func handleHomebrewKey(_ key: KeyEvent) async {
+    func handleHomebrewKey(_ key: KeyEvent) {
         guard state.brewInstalled else { return }
         switch key {
         case .char("m"):
@@ -93,7 +94,7 @@ extension AppController {
                 guard let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
                       list.indices.contains(idx) else { return }
                 let pkg = list[idx]
-                await runBusy("Upgrading \(sanitizeDisplayName(pkg.name))... (this may take a while)") {
+                runBusy("Upgrading \(sanitizeDisplayName(pkg.name))... (this may take a while)") {
                     let res = await HomebrewService.upgrade(package: pkg)
                     self.redrawIfNeeded()
                     self.state.setStatus(res.message, isError: !res.success)
@@ -104,11 +105,12 @@ extension AppController {
                             self.state.orphansLoaded = false
                         }
                     }
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadHomebrew(force: true)
                 }
             }
         case .char("U"):
-            await runBusy("Upgrading all Homebrew packages... (this may take a while)") {
+            runBusy("Upgrading all Homebrew packages... (this may take a while)") {
                 let res = await HomebrewService.upgradeAll()
                 self.redrawIfNeeded()
                 self.state.setStatus(res.message, isError: !res.success)
@@ -117,6 +119,7 @@ extension AppController {
                     self.state.appsLoaded = false
                     self.state.orphansLoaded = false
                 }
+                guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                 await self.loadHomebrew(force: true)
             }
         case .char("p"), .char("P"):
@@ -125,9 +128,10 @@ extension AppController {
                 guard let idx = state.resolvedSourceIndex(forScreenRow: state.currentCursor),
                       list.indices.contains(idx) else { return }
                 let pkg = list[idx]
-                await runBusy("\(pkg.isPinned ? "Unpinning" : "Pinning") \(sanitizeDisplayName(pkg.name))...") {
+                runBusy("\(pkg.isPinned ? "Unpinning" : "Pinning") \(sanitizeDisplayName(pkg.name))...") {
                     let res = await HomebrewService.togglePin(package: pkg)
                     self.state.setStatus(res.message, isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadHomebrew(force: true)
                 }
             }
@@ -162,7 +166,7 @@ extension AppController {
         }
     }
 
-    func handleHomebrewEnter() async {
+    func handleHomebrewEnter() {
         guard state.brewInstalled else { return }
         let cur = state.currentCursor
         switch state.brewSubTab {
@@ -181,7 +185,7 @@ extension AppController {
             }
             requestConfirm(message: "Install Homebrew \(pkg.isCask ? "cask" : "formula") '\(pkg.name)'? [y/n]", isDanger: false) { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Installing \(pkg.name)... (this may take a while)") {
+                self.runBusy("Installing \(pkg.name)... (this may take a while)") {
                     let res = await HomebrewService.install(package: pkg)
                     self.redrawIfNeeded()
                     self.state.setStatus(res.message, isError: !res.success)
@@ -191,6 +195,7 @@ extension AppController {
                             self.state.appsLoaded = false
                             self.state.orphansLoaded = false
                         }
+                        guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                         await self.loadHomebrew(force: true)
                         let installedIds = Set(self.state.brewPackages.map(\.id))
                         self.state.brewCatalogResults = self.state.brewCatalogResults.map { item in
@@ -220,7 +225,7 @@ extension AppController {
             guard actions.indices.contains(cur) else { return }
             let action = actions[cur]
             if action.id == "upgrade_all" {
-                await runBusy("Running brew upgrade... (this may take a while)") {
+                runBusy("Running brew upgrade... (this may take a while)") {
                     let res = await HomebrewService.upgradeAll()
                     self.redrawIfNeeded()
                     self.state.setStatus(res.message, isError: !res.success)
@@ -229,37 +234,42 @@ extension AppController {
                         self.state.appsLoaded = false
                         self.state.orphansLoaded = false
                     }
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadHomebrew(force: true)
                 }
             } else if action.id == "toggle_analytics" {
                 let target = state.brewMaintenance.analyticsEnabled ? "analytics_off" : "analytics_on"
-                await runBusy("Updating Homebrew analytics...") {
+                runBusy("Updating Homebrew analytics...") {
                     let res = await HomebrewService.runMaintenanceAction(target)
                     self.state.setStatus(res.message, isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadHomebrew(force: true)
                 }
             } else if action.id == "cleanup" {
                 requestConfirm(message: "Run 'brew cleanup --prune=all' to remove cached downloads (\(formatBytes(state.brewMaintenance.cacheSize)))? [y/n]") { [weak self] in
                     guard let self else { return }
-                    await self.runBusy("Running \(action.title)... (this may take a while)") {
+                    self.runBusy("Running \(action.title)... (this may take a while)") {
                         let res = await HomebrewService.runMaintenanceAction("cleanup")
                         self.state.setStatus(res.message, isError: !res.success)
+                        guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                         await self.loadHomebrew(force: true)
                     }
                 }
             } else if action.id == "autoremove" {
                 requestConfirm(message: "Run 'brew autoremove' to uninstall unused dependencies? [y/n]") { [weak self] in
                     guard let self else { return }
-                    await self.runBusy("Running \(action.title)... (this may take a while)") {
+                    self.runBusy("Running \(action.title)... (this may take a while)") {
                         let res = await HomebrewService.runMaintenanceAction("autoremove")
                         self.state.setStatus(res.message, isError: !res.success)
+                        guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                         await self.loadHomebrew(force: true)
                     }
                 }
             } else {
-                await runBusy("Running \(action.title)... (this may take a while)") {
+                runBusy("Running \(action.title)... (this may take a while)") {
                     let res = await HomebrewService.runMaintenanceAction(action.id)
                     self.state.setStatus(res.message, isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadHomebrew(force: true)
                 }
             }
@@ -278,7 +288,7 @@ extension AppController {
             let safe = targets.filter { !$0.isSelfProtected }
             requestConfirm(message: "Uninstall \(safe.count) Homebrew package(s)? [y/n]") { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Uninstalling \(safe.count) Homebrew package(s)... (this may take a while)") {
+                self.runBusy("Uninstalling \(safe.count) Homebrew package(s)... (this may take a while)") {
                     let res = await HomebrewService.uninstall(packages: safe)
                     self.redrawIfNeeded()
                     self.state.selectedBrewIds.removeAll()
@@ -290,6 +300,7 @@ extension AppController {
                             self.state.orphansLoaded = false
                         }
                     }
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadHomebrew(force: true)
                 }
             }
@@ -300,10 +311,14 @@ extension AppController {
             guard !tap.isSelfProtected else { state.setStatus("Protected tap [🔒 self]", isError: true); return }
             requestConfirm(message: "Remove Homebrew tap '\(tap.name)'? [y/n]") { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Removing tap \(tap.name)... (this may take a while)") {
+                self.runBusy("Removing tap \(tap.name)... (this may take a while)") {
                     let res = await HomebrewService.removeTap(tap)
                     self.state.setStatus(res.message, isError: !res.success)
-                    if res.success { self.state.brewTaps = await HomebrewService.listTaps() }
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
+                    if res.success {
+                        self.state.brewTaps = await HomebrewService.listTaps()
+                        self.clampCursor(for: .homebrew, count: self.currentVisibleRowCount())
+                    }
                 }
             }
         }
@@ -385,7 +400,7 @@ extension AppController {
                     ControlHint("Enter / →", "View package details"),
                     ControlHint("u / U", "Upgrade package / Upgrade all"),
                     ControlHint("p", "Pin / unpin formula"),
-                    ControlHint("d / Backspace", "Uninstall selected package(s)")
+                    ControlHint("d", "Uninstall selected package(s)")
                 ]
             )
         case .catalog:
@@ -439,7 +454,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("m / Shift+M", "Switch submode"),
                     ControlHint("i", "Add tap"),
-                    ControlHint("d / Backspace", "Remove focused tap")
+                    ControlHint("d", "Remove focused tap")
                 ]
             )
         case .maintenance:

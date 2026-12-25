@@ -18,14 +18,19 @@ extension AppController {
             }
             guard isCurrent() else { return }
             let appsSnapshot = self.state.apps
-            let steamGames = await SystemInventoryCache.shared.steamGames()
-            let mdfindPaths = await SystemInventoryCache.shared.mdfindAppPaths()
-            let sysNames = await SystemInventoryCache.shared.systemNames()
-            let cliIdx = await SystemInventoryCache.shared.cliIndex()
+            async let steamTask = SystemInventoryCache.shared.steamGames()
+            async let mdfindTask = SystemInventoryCache.shared.mdfindAppPaths()
+            async let sysNamesTask = SystemInventoryCache.shared.systemNames()
+            async let cliIdxTask = SystemInventoryCache.shared.cliIndex()
+            async let utilitiesTask = SystemInventoryCache.shared.utilitiesApps()
+            let (steamGames, mdfindPaths, sysNames, cliIdx, utilitiesApps) = await (
+                steamTask, mdfindTask, sysNamesTask, cliIdxTask, utilitiesTask
+            )
             guard isCurrent() else { return }
             let scanned: [OrphanItem] = await Task.detached(priority: .userInitiated) {
                 await OrphanScanner(
                     installedApps: appsSnapshot,
+                    utilitiesApps: utilitiesApps,
                     steamGames: steamGames,
                     mdfindAppPaths: mdfindPaths,
                     systemNames: sysNames,
@@ -70,17 +75,22 @@ extension AppController {
         let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
         requestConfirm(message: "Move \(targets.count) orphaned item(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
             guard let self else { return }
-            await self.runBusy("Moving orphaned files to Trash...") {
+            self.runBusy("Moving orphaned files to Trash...") {
                 let urls = targets.map(\.url)
-                let preCmd = prepareLaunchServiceBootout(for: urls)
-                let res = TrashManager.shared.moveToTrash(
-                    urls: urls,
-                    bundleName: "Orphaned",
-                    preCommand: preCmd
-                )
+                let res = await Task.detached(priority: .userInitiated) {
+                    let preCmd = prepareLaunchServiceBootout(for: urls)
+                    return TrashManager.shared.moveToTrash(
+                        urls: urls,
+                        bundleName: "Orphaned",
+                        preCommand: preCmd
+                    )
+                }.value
                 self.redrawIfNeeded()
                 let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
                 if !trashedKeys.isEmpty {
+                    if res.trashedURLs.contains(where: { isLaunchServicePlistPath($0.path) }) {
+                        self.state.servicesLoaded = false
+                    }
                     self.state.orphans.removeAll { trashedKeys.contains($0.url.standardizedFileURL.path.lowercased()) }
                     self.state.selectedOrphanIds = self.state.selectedOrphanIds.filter { id in
                         self.state.orphans.contains(where: { $0.id == id })
@@ -109,7 +119,7 @@ extension AppController {
         return []
     }
 
-    func buildOrphanedRenderData(sensitivity: String, visibleRange: Range<Int>) -> TabRenderData {
+    func buildOrphanedRenderData(visibleRange: Range<Int>) -> TabRenderData {
         let indices = state.filteredIndices
         let totalSize = indices.reduce(Int64(0)) { $0 + state.orphans[$1].size }
         let rows = sliceForViewport(indices, range: visibleRange).map { idx -> ListRow in
@@ -130,7 +140,7 @@ extension AppController {
         }
         let countLabel = state.filterQuery.isEmpty ? "\(indices.count) orphaned item(s)" : "\(indices.count)/\(state.orphans.count) orphaned item(s)"
         return TabRenderData(
-            leftInfo: "\(countLabel) · Mode: \(sensitivity)",
+            leftInfo: countLabel,
             rightInfo: "Reclaimable: \(formatBytes(totalSize))",
             rows: rows,
             isLoading: state.orphansLoading,
@@ -139,7 +149,7 @@ extension AppController {
             contextTitle: "Orphaned",
             contextualHints: [
                 ControlHint("/", "Filter orphaned items"),
-                ControlHint("d / Backspace", "Move selected item(s) to Trash")
+                ControlHint("d", "Move selected item(s) to Trash")
             ]
         )
     }
@@ -189,8 +199,11 @@ extension AppController {
         let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
         requestConfirm(message: "Move \(targets.count) plugin(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
             guard let self else { return }
-            await self.runBusy("Moving plugins to Trash...") {
-                let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Plugins")
+            self.runBusy("Moving plugins to Trash...") {
+                let urls = targets.map { URL(fileURLWithPath: $0.path) }
+                let res = await Task.detached(priority: .userInitiated) {
+                    TrashManager.shared.moveToTrash(urls: urls, bundleName: "Plugins")
+                }.value
                 self.redrawIfNeeded()
                 let trashedKeys = Set(res.trashedURLs.map { $0.standardizedFileURL.path.lowercased() })
                 if !trashedKeys.isEmpty {
@@ -252,7 +265,7 @@ extension AppController {
             contextTitle: "Plugins",
             contextualHints: [
                 ControlHint("/", "Filter plugins"),
-                ControlHint("d / Backspace", "Move selected plugin(s) to Trash")
+                ControlHint("d", "Move selected plugin(s) to Trash")
             ]
         )
     }
@@ -277,7 +290,7 @@ extension AppController {
         await scans.wait(.services)
     }
 
-    func handleServicesKey(_ key: KeyEvent) async {
+    func handleServicesKey(_ key: KeyEvent) {
         switch key {
         case .char("l"), .char("L"):
             let list = state.services
@@ -285,23 +298,25 @@ extension AppController {
                   list.indices.contains(idx) else { return }
             let svc = list[idx]
             if svc.isLoadStatusUnknown {
-                await runBusy("Toggling \(svc.label)...") {
+                runBusy("Toggling \(svc.label)...") {
                     let res = await ServiceScanner.toggleUnknownService(svc)
                     self.redrawIfNeeded()
                     self.state.setStatus(
                         res.success ? "\(res.actionLabel) succeeded for \(svc.label)" : res.message,
                         isError: !res.success
                     )
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadServices(force: true)
                 }
             } else {
                 let action = svc.isLoaded ? "Unloading" : "Loading"
-                await runBusy("\(action) \(svc.label)...") {
+                runBusy("\(action) \(svc.label)...") {
                     let res = svc.isLoaded
                         ? await ServiceScanner.unloadService(svc)
                         : await ServiceScanner.loadService(svc)
                     self.redrawIfNeeded()
                     self.state.setStatus(res.success ? "\(action) succeeded for \(svc.label)" : res.message, isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadServices(force: true)
                 }
             }
@@ -334,10 +349,11 @@ extension AppController {
         guard !targets.isEmpty else { return }
         requestConfirm(message: "Unload and move \(targets.count) service(s) to Trash? [y/n]") { [weak self] in
             guard let self else { return }
-            await self.runBusy("Removing \(targets.count) service(s)...") {
+            self.runBusy("Removing \(targets.count) service(s)...") {
                 var ok = 0
                 var lastErr: String? = nil
                 for svc in targets {
+                    if Task.isCancelled || self.terminal.shouldTerminate() { break }
                     let res = await ServiceScanner.removeService(svc)
                     if res.success { ok += 1 } else { lastErr = res.message }
                 }
@@ -350,6 +366,7 @@ extension AppController {
                 } else {
                     self.state.setStatus(lastErr ?? "Failed to remove service(s)", isError: true)
                 }
+                guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                 await self.loadServices(force: true)
             }
         }
@@ -408,7 +425,7 @@ extension AppController {
             contextualHints: [
                 ControlHint("/", "Filter services"),
                 ControlHint("l", "Load / unload focused service"),
-                ControlHint("d / Backspace", "Unload & move selected service(s) to Trash")
+                ControlHint("d", "Unload & move selected service(s) to Trash")
             ]
         )
     }

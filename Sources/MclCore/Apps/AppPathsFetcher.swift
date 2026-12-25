@@ -167,7 +167,9 @@ public final class AppPathsFetcher: Sendable {
         let bundleComponents = appInfo.bundleIdentifier
             .components(separatedBy: ".")
             .compactMap { $0 != "-" ? $0.lowercased() : nil }
-        let bundleLastTwo = bundleComponents.suffix(2).joined().pearFormat()
+        let bundleLastTwo = bundleComponents.count >= 2
+            ? bundleComponents.suffix(2).joined().pearFormat()
+            : ""
         let formattedAppName = appInfo.appName.pearFormat()
         let appNameLettersOnly = Self.safeLettersOnlyName(formattedAppName: formattedAppName)
         let pathComponentRaw = appInfo.path.deletingPathExtension().lastPathComponent
@@ -477,13 +479,13 @@ public final class AppPathsFetcher: Sendable {
 
         for dir in dirs {
             let name = dir.lastPathComponent
-            if name == bundleId {
+            if name.caseInsensitiveCompare(bundleId) == .orderedSame {
                 result.append(dir)
             } else {
                 let meta = dir.appendingPathComponent(".com.apple.containermanagerd.metadata.plist")
                 if let dict = NSDictionary(contentsOf: meta) as? [String: Any],
                    let id = dict["MCMMetadataIdentifier"] as? String,
-                   id == bundleId {
+                   id.caseInsensitiveCompare(bundleId) == .orderedSame {
                     result.append(dir)
                 }
             }
@@ -642,7 +644,7 @@ public final class AppPathsFetcher: Sendable {
                     continue
                 }
                 if isLibraryRoot && depth == 0 {
-                    if !SearchConditions.skipDeepSearch.contains(entry) {
+                    if !SearchConditions.skipLibrarySubdirs.contains(entry) {
                         subdirs.append(itemURL)
                     }
                 } else if isSharedVendorContainer(itemURL) || Locations.standardLibrarySubdirectories.contains(entry) {
@@ -670,7 +672,12 @@ public final class AppPathsFetcher: Sendable {
 
     private func isHardSkippedPath(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path
-        if path == "/System" || path.hasPrefix("/System/") { return true }
+        let lowerPath = path.lowercased()
+        if lowerPath == "/system" || lowerPath.hasPrefix("/system/") { return true }
+        let mobileSyncRoot = "\(homePath.lowercased())/library/application support/mobilesync"
+        if lowerPath == mobileSyncRoot || lowerPath.hasPrefix(mobileSyncRoot + "/") {
+            return true
+        }
         if SelfProtection.shared.isProtectedPath(path) { return true }
         if Self.isProtectedCLIDotdirPath(path)
             || Self.protectedCLIDotdirs.contains(url.lastPathComponent.lowercased()) {
@@ -726,7 +733,7 @@ public final class AppPathsFetcher: Sendable {
         regularNonDatalessFileInfo(atPath: path, followSymlinks: false)
     }
 
-    /// Optional deep content inspection (enabled via Settings -> Search Text Content).
+    /// Optional file content inspection (enabled via Settings -> Search Text Content).
     /// Checks small metadata/config files (`.plist`, `.json`, `.conf`, `.xml`, `.ini` <= 256 KB)
     /// for an exact reference to this app's bundle identifier or `.app` path.
     public func matchesFileContent(at url: URL) -> Bool {
@@ -997,7 +1004,7 @@ public final class AppPathsFetcher: Sendable {
         if cached.useBundleIdentifier && !cached.formattedBundleId.isEmpty && normalizedItemName.contains(cached.formattedBundleId) {
             return "bundle ID"
         }
-        if let base = cached.formattedBaseBundleId, base.count >= 5, normalizedItemName.contains(base) {
+        if cached.useBundleIdentifier, let base = cached.formattedBaseBundleId, base.count >= 5, normalizedItemName.contains(base) {
             return "bundle ID"
         }
         if matchesIdentifier(cached.formattedAppName, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: isStrict)
@@ -1012,16 +1019,16 @@ public final class AppPathsFetcher: Sendable {
            matchesIdentifier(stripped, normalizedItemName: normalizedItemName, rawTokens: rawTokens, strictOnly: false) {
             return "name"
         }
-        if !isStrict && cached.bundleLastTwoComponents.count >= 5 {
+        if !isStrict && cached.useBundleIdentifier && cached.bundleLastTwoComponents.count >= 5 {
             if !isGenericBundleLeaf && normalizedItemName.contains(cached.bundleLastTwoComponents) {
                 return "bundle ID"
             }
         }
-        if sensitivity == .deep, !isSharedVendor, let company = cached.formattedCompanyName, company.count >= 5,
+        if sensitivity == .enhanced, !isSharedVendor, let company = cached.formattedCompanyName, company.count >= 5,
            normalizedItemName.contains(company) {
             return "company"
         }
-        if sensitivity == .deep, !isSharedTeamId, let team = cached.formattedTeamIdentifier, team.count >= 5,
+        if sensitivity == .enhanced, !isSharedTeamId, let team = cached.formattedTeamIdentifier, team.count >= 5,
            normalizedItemName.contains(team) {
             return "TeamID"
         }

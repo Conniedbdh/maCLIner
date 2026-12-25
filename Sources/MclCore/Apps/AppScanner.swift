@@ -231,11 +231,11 @@ public enum AppScanner {
     }
 
     private static func isExcludedSystemApp(_ url: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        return path == "/Applications/Safari.app"
-            || path.hasPrefix("/Applications/Safari.app/")
-            || path.hasPrefix("/Applications/Utilities/")
-            || path.hasPrefix("/System/")
+        let lower = url.standardizedFileURL.path.lowercased()
+        return lower == "/applications/safari.app"
+            || lower.hasPrefix("/applications/safari.app/")
+            || lower.hasPrefix("/applications/utilities/")
+            || lower.hasPrefix("/system/")
     }
 
     public static func inspectApp(
@@ -538,14 +538,15 @@ public enum AppScanner {
                 continue
             }
 
-            if entry.hasSuffix(".app") {
+            let lowerEntry = entry.lowercased()
+            if lowerEntry.hasSuffix(".app") {
                 if seen.insert(url.path).inserted {
                     results.append(url)
                 }
             } else if depth < maxDepth {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue {
-                    if !entry.hasSuffix(".bundle") && !entry.hasSuffix(".framework") {
+                    if !lowerEntry.hasSuffix(".bundle") && !lowerEntry.hasSuffix(".framework") {
                         collectReferenceApps(in: fullPath, depth: depth + 1, maxDepth: maxDepth, into: &results, seen: &seen)
                     }
                 }
@@ -1381,9 +1382,10 @@ public enum SteamLibraryScanner {
                 guard fm.fileExists(atPath: childURL.path, isDirectory: &isDir), isDir.boolValue else {
                     continue
                 }
-                if entry.hasSuffix(".app") {
+                let lowerEntry = entry.lowercased()
+                if lowerEntry.hasSuffix(".app") {
                     inspectPlist(at: childURL)
-                } else if !entry.hasSuffix(".bundle") && !entry.hasSuffix(".framework") {
+                } else if !lowerEntry.hasSuffix(".bundle") && !lowerEntry.hasSuffix(".framework") {
                     walk(childURL, depth: depth + 1)
                 }
             }

@@ -396,8 +396,8 @@ public enum TUIWidgets {
         folderDraft: String
     ) {
         let boxW = min(buf.width - 4, 72)
-        let boxH = min(buf.height - 4, 14)
-        guard boxW >= 40, boxH >= 12 else { return }
+        let boxH = min(buf.height - 2, 14)
+        guard boxW >= 40, boxH >= 10 else { return }
 
         let x = (buf.width - boxW) / 2
         let y = (buf.height - boxH) / 2
@@ -412,7 +412,7 @@ public enum TUIWidgets {
 
         let items: [(String, String, String)] = [
             ("Search Sensitivity", config.searchSensitivity.displayName, config.searchSensitivity.description),
-            ("Search Text Content", config.searchTextContent ? "[ON]" : "[OFF]", "Inspect plist/text content during deep app scans"),
+            ("Search Text Content", config.searchTextContent ? "[ON]" : "[OFF]", "Inspect plist/config files for bundle ID or .app path references"),
             ("Brew Cleanup on Uninstall", config.brewCleanupOnAppUninstall ? "[ON]" : "[OFF]", "Sync Homebrew Cask cache after uninstalling an app"),
             ("App Folders (\(config.customAppFolders.count))", config.customAppFolders.map { sanitizeDisplayName($0) }.joined(separator: ", "), "Custom folders scanned for applications")
         ]
@@ -427,10 +427,31 @@ public enum TUIWidgets {
             let prefix = focused ? "> " : "  "
             buf.write(x: x + 2, y: drawY, text: prefix + item.0, style: CellStyle(fg: focused ? Theme.white : .default, bg: rowBg, bold: focused), maxWidth: boxW - 22)
 
-            let valW = ScreenBuffer.stringDisplayWidth(item.1)
-            let valX = max(x + 28, x + boxW - min(valW, boxW - 32) - 3)
-            let valColor: ANSIColor = item.1 == "[ON]" ? Theme.accentBright : (item.1 == "[OFF]" ? Theme.muted : Theme.cyan)
-            buf.write(x: valX, y: drawY, text: item.1, style: CellStyle(fg: valColor, bg: rowBg, bold: true), maxWidth: x + boxW - valX - 2)
+            if idx == 0 {
+                let strictText = SearchSensitivityLevel.strict.displayName
+                let sepText = " / "
+                let enhancedText = SearchSensitivityLevel.enhanced.displayName
+                let fullW = ScreenBuffer.stringDisplayWidth(strictText + sepText + enhancedText)
+                let valX = max(x + 28, x + boxW - fullW - 3)
+                let isStrict = config.searchSensitivity == .strict
+                let strictStyle = isStrict
+                    ? CellStyle(fg: Theme.cyan, bg: rowBg, bold: true)
+                    : CellStyle(fg: Theme.muted, bg: rowBg)
+                let sepStyle = CellStyle(fg: Theme.muted, bg: rowBg)
+                let enhancedStyle = !isStrict
+                    ? CellStyle(fg: Theme.cyan, bg: rowBg, bold: true)
+                    : CellStyle(fg: Theme.muted, bg: rowBg)
+                var cx = valX
+                let maxEnd = x + boxW - 2
+                cx += buf.write(x: cx, y: drawY, text: strictText, style: strictStyle, maxWidth: max(0, maxEnd - cx))
+                cx += buf.write(x: cx, y: drawY, text: sepText, style: sepStyle, maxWidth: max(0, maxEnd - cx))
+                buf.write(x: cx, y: drawY, text: enhancedText, style: enhancedStyle, maxWidth: max(0, maxEnd - cx))
+            } else {
+                let valW = ScreenBuffer.stringDisplayWidth(item.1)
+                let valX = max(x + 28, x + boxW - min(valW, boxW - 32) - 3)
+                let valColor: ANSIColor = item.1 == "[ON]" ? Theme.accentBright : (item.1 == "[OFF]" ? Theme.muted : Theme.cyan)
+                buf.write(x: valX, y: drawY, text: item.1, style: CellStyle(fg: valColor, bg: rowBg, bold: true), maxWidth: x + boxW - valX - 2)
+            }
 
             buf.write(x: x + 4, y: drawY + 1, text: item.2, style: CellStyle(fg: Theme.muted, bg: bg), maxWidth: boxW - 6)
             drawY += 2

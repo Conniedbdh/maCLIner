@@ -3,29 +3,25 @@ import Foundation
 public enum SearchSensitivityLevel: String, Codable, CaseIterable, Sendable {
     case strict
     case enhanced
-    case deep
 
     public var displayName: String {
         switch self {
         case .strict: return "Strict"
         case .enhanced: return "Enhanced"
-        case .deep: return "Deep"
         }
     }
 
     public var description: String {
         switch self {
         case .strict: return "Safest mode: exact bundle IDs & verified paths only"
-        case .enhanced: return "Balanced: adds name & vendor-safe heuristic matching"
-        case .deep: return "Aggressive: scans deeper Library folders & broader names"
+        case .enhanced: return "Broader: adds name, company & TeamID matching and dev user data"
         }
     }
 
     public func next() -> SearchSensitivityLevel {
         switch self {
         case .strict: return .enhanced
-        case .enhanced: return .deep
-        case .deep: return .strict
+        case .enhanced: return .strict
         }
     }
 }

@@ -37,7 +37,7 @@ extension AppController {
         await scans.wait(.dev)
     }
 
-    func handleDevKey(_ key: KeyEvent) async {
+    func handleDevKey(_ key: KeyEvent) {
         switch key {
         case .char("m"), .char("M"):
             state.resetFilter()
@@ -48,41 +48,6 @@ extension AppController {
             state.scrolls[.dev] = 0
             state.selectedDevIds.removeAll()
             startDevSubModeLoad(force: false)
-        case .char("c"), .char("C"):
-            // Clear contents only (preserving root folder — Pearcleaner fork fix!)
-            if state.devMode == .caches {
-                let targets = selectedOrFocusedDevPaths()
-                guard !targets.isEmpty else { return }
-                let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
-                let userDataWarn = targets.contains { $0.category == .userData } ? "⚠ USER DATA — " : ""
-                requestConfirm(
-                    message: "\(userDataWarn)Move contents of \(targets.count) folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]"
-                ) { [weak self] in
-                    guard let self else { return }
-                    await self.runBusy("Clearing folder contents...") {
-                        var cleared = 0
-                        var lastErr: String? = nil
-                        for item in targets {
-                            let res = TrashManager.shared.trashDirectoryContents(at: item.path, bundleName: "Dev-\(item.environmentName)")
-                            if res.success {
-                                cleared += 1
-                            } else {
-                                lastErr = res.error ?? lastErr
-                            }
-                        }
-                        self.redrawIfNeeded()
-                        self.state.selectedDevIds.removeAll()
-                        if cleared == targets.count && lastErr == nil {
-                            self.state.setStatus("Cleared contents of \(cleared) folder(s) to Trash ✓")
-                        } else if cleared > 0 {
-                            self.state.setStatus("Cleared \(cleared)/\(targets.count) folder(s); failed: \(lastErr ?? "Clear failed")", isError: true)
-                        } else {
-                            self.state.setStatus(lastErr ?? "Failed to clear folder contents", isError: true)
-                        }
-                        await self.loadDev(force: true)
-                    }
-                }
-            }
         default:
             break
         }
@@ -135,11 +100,18 @@ extension AppController {
             let userDataWarn = targets.contains { $0.category == .userData } ? "⚠ USER DATA — " : ""
             requestConfirm(message: "\(userDataWarn)Move \(targets.count) Dev folder(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Moving Dev folders to Trash...") {
-                    let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "DevCaches")
+                self.runBusy("Moving Dev folders to Trash...") {
+                    let urls = targets.map { URL(fileURLWithPath: $0.path) }
+                    let res = await Task.detached(priority: .userInitiated) {
+                        TrashManager.shared.moveToTrash(urls: urls, bundleName: "DevCaches")
+                    }.value
                     self.redrawIfNeeded()
                     self.state.selectedDevIds.removeAll()
+                    if res.success || res.trashedCount > 0 {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
+                    }
                     self.state.setStatus(res.success ? "Moved \(res.trashedCount) Dev item(s) to Trash ✓" : (res.error ?? "Failed"), isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     await self.loadDev(force: true)
                 }
             }
@@ -149,11 +121,15 @@ extension AppController {
             let totalBytes = targets.reduce(Int64(0)) { $0 + $1.size }
             requestConfirm(message: "Move \(targets.count) orphaned workspace(s) (\(formatBytes(totalBytes))) to Trash? [y/n]") { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Cleaning orphaned workspaces...") {
-                    let res = TrashManager.shared.moveToTrash(urls: targets.map { URL(fileURLWithPath: $0.path) }, bundleName: "Workspaces")
+                self.runBusy("Cleaning orphaned workspaces...") {
+                    let urls = targets.map { URL(fileURLWithPath: $0.path) }
+                    let res = await Task.detached(priority: .userInitiated) {
+                        TrashManager.shared.moveToTrash(urls: urls, bundleName: "Workspaces")
+                    }.value
                     self.redrawIfNeeded()
                     self.state.selectedDevIds.removeAll()
                     self.state.setStatus(res.success ? "Cleaned \(res.trashedCount) workspace(s) ✓" : (res.error ?? "Failed"), isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     self.state.devWorkspaces = await DevScanner.scanOrphanedWorkspaces()
                     self.state.devWorkspacesLoaded = true
                     self.clampCursor(for: .dev, count: self.currentVisibleRowCount())
@@ -174,13 +150,17 @@ extension AppController {
             let breakFlagNote = needsBreak ? " [--break-system-packages]" : ""
             requestConfirm(message: "Uninstall \(targets.count) pip package(s)\(breakFlagNote)? [y/n]") { [weak self] in
                 guard let self else { return }
-                await self.runBusy("Uninstalling \(targets.count) pip package(s)...") {
+                self.runBusy("Uninstalling \(targets.count) pip package(s)...") {
                     let res = await DevScanner.uninstallPipPackages(
-                        targets.map(\.name),
+                        targets,
                         allowBreakSystemPackages: needsBreak
                     )
                     self.state.selectedDevIds.removeAll()
+                    if res.success {
+                        await SystemInventoryCache.shared.invalidateUserInventory()
+                    }
                     self.state.setStatus(res.success ? "Uninstalled \(targets.count) pip package(s) ✓" : res.output, isError: !res.success)
+                    guard !Task.isCancelled && !self.terminal.shouldTerminate() else { return }
                     self.state.devPipPackages = await DevScanner.scanPipPackages()
                     self.state.devPipLoaded = true
                     self.clampCursor(for: .dev, count: self.currentVisibleRowCount())
@@ -220,8 +200,7 @@ extension AppController {
         return []
     }
 
-    func buildDevRenderData(sensitivity: String, visibleRange: Range<Int>) -> TabRenderData {
-        let modeHeader = "Sensitivity: \(sensitivity)"
+    func buildDevRenderData(visibleRange: Range<Int>) -> TabRenderData {
         switch state.devMode {
         case .caches:
             let indices = state.filteredIndices
@@ -250,8 +229,8 @@ extension AppController {
             }
             let countLabel = state.filterQuery.isEmpty ? "\(indices.count) paths" : "\(indices.count)/\(state.devPaths.count) paths"
             return TabRenderData(
-                leftInfo: modeHeader,
-                rightInfo: "\(countLabel) · \(formatBytes(totalSize))",
+                leftInfo: countLabel,
+                rightInfo: "Total: \(formatBytes(totalSize))",
                 rows: rows,
                 isLoading: state.devLoading,
                 loadingMsg: "Scanning developer caches & toolchains...",
@@ -260,8 +239,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("/", "Filter dev paths"),
                     ControlHint("m / Shift+M", "Switch submode"),
-                    ControlHint("c", "Clear folder contents"),
-                    ControlHint("d / Backspace", "Move selected folder(s) to Trash")
+                    ControlHint("d", "Move selected folder(s) to Trash")
                 ]
             )
         case .workspaces:
@@ -281,8 +259,8 @@ extension AppController {
             }
             let countLabel = state.filterQuery.isEmpty ? "\(indices.count) orphaned" : "\(indices.count)/\(state.devWorkspaces.count) orphaned"
             return TabRenderData(
-                leftInfo: modeHeader,
-                rightInfo: "\(countLabel) · \(formatBytes(totalSize))",
+                leftInfo: countLabel,
+                rightInfo: "Total: \(formatBytes(totalSize))",
                 rows: rows,
                 isLoading: state.devLoading,
                 loadingMsg: "Scanning IDE workspaceStorage...",
@@ -291,7 +269,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("/", "Filter orphaned workspaces"),
                     ControlHint("m / Shift+M", "Switch submode"),
-                    ControlHint("d / Backspace", "Move selected workspace(s) to Trash")
+                    ControlHint("d", "Move selected workspace(s) to Trash")
                 ]
             )
         case .pip:
@@ -321,8 +299,8 @@ extension AppController {
             }
             let countLabel = state.filterQuery.isEmpty ? "\(indices.count) pip packages" : "\(indices.count)/\(state.devPipPackages.count) pip packages"
             return TabRenderData(
-                leftInfo: modeHeader,
-                rightInfo: countLabel,
+                leftInfo: countLabel,
+                rightInfo: "",
                 rows: rows,
                 isLoading: state.devLoading,
                 loadingMsg: "Querying pip3 packages...",
@@ -331,7 +309,7 @@ extension AppController {
                 contextualHints: [
                     ControlHint("/", "Filter pip packages"),
                     ControlHint("m / Shift+M", "Switch submode"),
-                    ControlHint("d / Backspace", "Uninstall selected pip package(s)")
+                    ControlHint("d", "Uninstall selected pip package(s)")
                 ]
             )
         }

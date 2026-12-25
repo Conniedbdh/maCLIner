@@ -141,7 +141,7 @@ public enum ServiceScanner {
                 ? "/bin/launchctl bootout \(domain) \(qPath) 2>&1 || /bin/launchctl unload \(qPath) 2>&1"
                 : "/bin/launchctl disable \(domain)/\(qLabel) 2>&1"
             let loadCmd = hasFile
-                ? "/bin/launchctl bootstrap \(domain) \(qPath) 2>&1 || /bin/launchctl load \(qPath) 2>&1"
+                ? "/bin/launchctl enable \(domain)/\(qLabel) >/dev/null 2>&1 ; (/bin/launchctl bootstrap \(domain) \(qPath) 2>&1 || /bin/launchctl load \(qPath) 2>&1)"
                 : "/bin/launchctl enable \(domain)/\(qLabel) 2>&1"
 
             let combined = """
@@ -273,6 +273,14 @@ public enum ServiceScanner {
             if sys.succeeded {
                 snapshot.systemQuerySucceeded = true
                 parseLaunchctlList(sys.stdout, context: "system", into: &snapshot.system)
+            }
+            let sysDisabledRes = ProcessRunner.runSync(
+                executable: "/bin/launchctl",
+                arguments: ["print-disabled", "system"],
+                environment: ProcessRunner.systemEnvironment
+            )
+            if sysDisabledRes.succeeded {
+                snapshot.systemDisabled = parseLaunchctlDisabledLabels(sysDisabledRes.stdout)
             }
             return snapshot
         }

@@ -306,6 +306,9 @@ public extension URL {
     var isProtected: Bool {
         let fm = FileManager.default
         let parent = deletingLastPathComponent().path
+        if isSymlinkAtPath(path) {
+            return !fm.isWritableFile(atPath: parent)
+        }
         return !fm.isWritableFile(atPath: path) || !fm.isWritableFile(atPath: parent)
     }
 
@@ -559,4 +562,57 @@ public func parallelMap<T: Sendable, R: Sendable>(
         }
         return results.compactMap { $0 }
     }
+}
+
+/// Awaits an unstructured `Task<Void, Never>` with a hard timeout that does NOT hang
+/// even if the task is blocked in a non-cancellable POSIX call (unlike `withTaskGroup`,
+/// which always waits for all child tasks to exit before returning).
+/// Returns `true` if `task` finished before the deadline, or `false` on timeout.
+@discardableResult
+public func waitForTaskWithTimeout(_ task: Task<Void, Never>, seconds: Double) async -> Bool {
+    final class OneShotResume: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var resolvedResult: Bool?
+
+        func store(_ cont: CheckedContinuation<Bool, Never>) {
+            lock.lock()
+            if let result = resolvedResult {
+                lock.unlock()
+                cont.resume(returning: result)
+            } else {
+                continuation = cont
+                lock.unlock()
+            }
+        }
+
+        func resumeOnce(_ completedInTime: Bool) {
+            lock.lock()
+            guard resolvedResult == nil else {
+                lock.unlock()
+                return
+            }
+            resolvedResult = completedInTime
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: completedInTime)
+        }
+    }
+
+    let gate = OneShotResume()
+    let waiter = Task {
+        await task.value
+        gate.resumeOnce(true)
+    }
+    let timer = Task {
+        try? await Task.sleep(for: .seconds(max(0, seconds)))
+        gate.resumeOnce(false)
+    }
+    let finishedInTime = await withCheckedContinuation { cont in
+        gate.store(cont)
+    }
+    waiter.cancel()
+    timer.cancel()
+    return finishedInTime
 }
