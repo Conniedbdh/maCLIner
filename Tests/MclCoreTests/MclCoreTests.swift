@@ -2367,14 +2367,37 @@ struct MclCoreTests {
 
     @Test("ReleaseVerification validates GitHub HTTPS URLs, SemVer 2.0.0 ordering, and SHA-256 checksum formats")
     func releaseVerificationSafety() {
-        // 1. HTTPS GitHub download URL allowlist
-        #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl-arm64")!))
+        // 1. HTTPS GitHub download URL allowlist & `/releases/latest` redirect tag extraction
+        #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl")!))
         #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/123")!))
         #expect(ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://release-assets.githubusercontent.com/abc")!))
-        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "http://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl-arm64")!))
-        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://github.com.evil.example/mcl-arm64")!))
-        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://evilgithubusercontent.com/mcl-arm64")!))
-        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "file:///tmp/mcl-arm64")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "http://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://github.com.evil.example/mcl")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "https://evilgithubusercontent.com/mcl")!))
+        #expect(!ReleaseVerification.isAllowedGitHubDownloadURL(URL(string: "file:///tmp/mcl")!))
+
+        #expect(ReleaseVerification.extractReleaseTag(
+            fromLatestRedirectURL: URL(string: "https://github.com/Conniedbdh/macCLIner/releases/tag/v1.8")!,
+            repo: "Conniedbdh/macCLIner"
+        ) == "v1.8")
+        #expect(ReleaseVerification.extractReleaseTag(
+            fromLatestRedirectURL: URL(string: "https://github.com/Conniedbdh/macCLIner/releases")!,
+            repo: "Conniedbdh/macCLIner"
+        ) == nil)
+        #expect(ReleaseVerification.extractReleaseTag(
+            fromLatestRedirectURL: URL(string: "https://evil.example/Conniedbdh/macCLIner/releases/tag/v1.8")!,
+            repo: "Conniedbdh/macCLIner"
+        ) == nil)
+        #expect(ReleaseVerification.releaseDownloadURL(
+            repo: "Conniedbdh/macCLIner",
+            tag: "v1.8",
+            assetName: "mcl"
+        )?.absoluteString == "https://github.com/Conniedbdh/macCLIner/releases/download/v1.8/mcl")
+        #expect(ReleaseVerification.releaseDownloadURL(
+            repo: "Conniedbdh/macCLIner",
+            tag: "../evil",
+            assetName: "mcl"
+        ) == nil)
 
         // 2. SemVer 2.0.0 precedence
         #expect(ReleaseVerification.isNewer(latest: "v1.8", current: "1.7") == true)
@@ -2392,19 +2415,19 @@ struct MclCoreTests {
         let upperHex = String(repeating: "B2", count: 32)
         let otherHex = String(repeating: "c3", count: 32)
 
-        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex)\n", assetName: "mcl-arm64") == validHex)
-        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(upperHex)  mcl-arm64\n", assetName: "mcl-arm64") == upperHex.lowercased())
-        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex) *mcl-arm64\n", assetName: "mcl-arm64") == validHex)
-        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex)  dist/mcl-arm64\n", assetName: "mcl-arm64") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex)\n", assetName: "mcl") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(upperHex)  mcl\n", assetName: "mcl") == upperHex.lowercased())
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex) *mcl\n", assetName: "mcl") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "\(validHex)  dist/mcl\n", assetName: "mcl") == validHex)
 
         let multiLine = """
         \(otherHex)  other-binary
-        \(validHex)  mcl-arm64
+        \(validHex)  mcl
         """
-        #expect(ReleaseVerification.extractExpectedSHA256(from: multiLine, assetName: "mcl-arm64") == validHex)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: multiLine, assetName: "mcl") == validHex)
         #expect(ReleaseVerification.extractExpectedSHA256(from: multiLine, assetName: "missing-asset") == nil)
-        #expect(ReleaseVerification.extractExpectedSHA256(from: "deadbeef  mcl-arm64\n", assetName: "mcl-arm64") == nil)
-        #expect(ReleaseVerification.extractExpectedSHA256(from: "", assetName: "mcl-arm64") == nil)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "deadbeef  mcl\n", assetName: "mcl") == nil)
+        #expect(ReleaseVerification.extractExpectedSHA256(from: "", assetName: "mcl") == nil)
     }
 
     @Test("Enhanced mode includes company & TeamID matching, keeps Google Shared SDK protected, and Settings draws Strict / Enhanced toggle")

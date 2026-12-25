@@ -18,40 +18,42 @@ if [ "$MACOS_MAJOR" -lt 27 ]; then
     exit 1
 fi
 
-# 2. Resolve download URL and required SHA-256 checksum asset from latest GitHub Release
+# 2. Resolve latest release tag via github.com redirect (avoids api.github.com 60 req/hr IP rate limits)
 echo "Fetching latest release from github.com/$REPO..."
-RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/latest")"
-DOWNLOAD_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url":[[:space:]]*"[^"]*(mcl-arm64|mcl-macos-arm64|/mcl)"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+LATEST_URL="https://github.com/$REPO/releases/latest"
+FINAL_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LATEST_URL" || true)"
 
-if [ -z "$DOWNLOAD_URL" ]; then
-    echo "Error: Could not find an arm64 binary asset in the latest release." >&2
+case "$FINAL_URL" in
+    "https://github.com/$REPO/releases/tag/"*)
+        TAG="${FINAL_URL##*/releases/tag/}"
+        TAG="${TAG%%\?*}"
+        TAG="${TAG%%#*}"
+        ;;
+    *)
+        echo "Error: Could not resolve latest release tag from $LATEST_URL." >&2
+        exit 1
+        ;;
+esac
+
+if [ -z "$TAG" ]; then
+    echo "Error: Resolved empty release tag from $FINAL_URL." >&2
     exit 1
 fi
 
+ASSET_NAME="$BIN_NAME"
+DOWNLOAD_URL="https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME"
+SHA_URL="https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME.sha256"
+
 case "$DOWNLOAD_URL" in
-    https://github.com/*|https://*.githubusercontent.com/*) ;;
+    https://github.com/*) ;;
     *)
         echo "Error: Refusing untrusted binary download URL: $DOWNLOAD_URL" >&2
         exit 1
         ;;
 esac
 
-ASSET_NAME="$(basename "$DOWNLOAD_URL")"
-ESCAPED_ASSET_NAME="$(printf '%s' "$ASSET_NAME" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
-
-# Fail-closed: require a SHA-256 checksum asset in the release before installing
-SHA_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE "\"browser_download_url\":[[:space:]]*\"[^\"]*/${ESCAPED_ASSET_NAME}\\.sha256\"" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
-if [ -z "$SHA_URL" ]; then
-    SHA_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url":[[:space:]]*"[^"]*(\.sha256|checksums\.txt|sha256sums\.txt)"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
-fi
-
-if [ -z "$SHA_URL" ]; then
-    echo "Error: Latest release is missing a required SHA-256 checksum asset. Aborting install." >&2
-    exit 1
-fi
-
 case "$SHA_URL" in
-    https://github.com/*|https://*.githubusercontent.com/*) ;;
+    https://github.com/*) ;;
     *)
         echo "Error: Refusing untrusted SHA-256 checksum URL: $SHA_URL" >&2
         exit 1

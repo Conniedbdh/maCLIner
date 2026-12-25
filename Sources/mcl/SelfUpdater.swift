@@ -4,16 +4,8 @@ import CryptoKit
 import MclCore
 
 enum SelfUpdater {
-    private struct GitHubRelease: Decodable {
-        let tag_name: String
-        let html_url: String
-        let assets: [Asset]
-
-        struct Asset: Decodable {
-            let name: String
-            let browser_download_url: String
-        }
-    }
+    private static let releaseAssetName = MclMeta.binaryName // "mcl"
+    private static let checksumAssetName = "\(MclMeta.binaryName).sha256" // "mcl.sha256"
 
     private final class StrictGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(
@@ -28,6 +20,19 @@ enum SelfUpdater {
                 return
             }
             completionHandler(request)
+        }
+    }
+
+    /// Captures the single `302` redirect from `/releases/latest` without downloading the HTML page.
+    private final class LatestRedirectCaptureDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
         }
     }
 
@@ -58,32 +63,57 @@ enum SelfUpdater {
 
         print("Checking for updates from github.com/\(MclMeta.githubRepo)...")
 
-        guard let apiURL = URL(string: "https://api.github.com/repos/\(MclMeta.githubRepo)/releases/latest") else {
+        guard let latestURL = URL(string: "https://github.com/\(MclMeta.githubRepo)/releases/latest") else {
             fputs("Error: Invalid update URL.\n", stderr)
             return 1
         }
 
-        let session = URLSession(configuration: .ephemeral, delegate: StrictGitHubRedirectDelegate(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        let probeSession = URLSession(configuration: .ephemeral, delegate: LatestRedirectCaptureDelegate(), delegateQueue: nil)
+        defer { probeSession.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: apiURL)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 15
+        let downloadSession = URLSession(configuration: .ephemeral, delegate: StrictGitHubRedirectDelegate(), delegateQueue: nil)
+        defer { downloadSession.finishTasksAndInvalidate() }
+
+        var latestRequest = URLRequest(url: latestURL)
+        latestRequest.httpMethod = "HEAD"
+        latestRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
+        latestRequest.timeoutInterval = 15
 
         do {
-            let (data, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                if http.statusCode == 404 {
-                    print("No releases published yet at github.com/\(MclMeta.githubRepo).")
-                    return 0
-                }
-                fputs("Error: GitHub API returned HTTP \(http.statusCode).\n", stderr)
+            let (_, latestResp) = try await probeSession.data(for: latestRequest)
+            guard let latestHTTP = latestResp as? HTTPURLResponse else {
+                fputs("Error: Unexpected response from GitHub.\n", stderr)
                 return 1
             }
 
-            let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-            let latestVersion = stripLeadingV(release.tag_name)
+            let resolvedURL: URL?
+            if (300...399).contains(latestHTTP.statusCode),
+               let loc = latestHTTP.value(forHTTPHeaderField: "Location") {
+                resolvedURL = URL(string: loc, relativeTo: latestURL)?.absoluteURL
+            } else if latestHTTP.statusCode == 200 {
+                resolvedURL = latestHTTP.url
+            } else if latestHTTP.statusCode == 404 {
+                print("No releases published yet at github.com/\(MclMeta.githubRepo).")
+                return 0
+            } else {
+                fputs("Error: GitHub returned HTTP \(latestHTTP.statusCode).\n", stderr)
+                return 1
+            }
+
+            guard let resolvedURL else {
+                fputs("Error: Could not resolve latest release URL from GitHub.\n", stderr)
+                return 1
+            }
+
+            guard let releaseTag = ReleaseVerification.extractReleaseTag(
+                fromLatestRedirectURL: resolvedURL,
+                repo: MclMeta.githubRepo
+            ) else {
+                print("No releases published yet at github.com/\(MclMeta.githubRepo).")
+                return 0
+            }
+
+            let latestVersion = stripLeadingV(releaseTag)
             if !isNewer(latest: latestVersion, current: MclMeta.version) {
                 print("macCLIner v\(MclMeta.version) is already up to date.")
                 return 0
@@ -91,60 +121,47 @@ enum SelfUpdater {
 
             print("Found new version: v\(latestVersion) (current: v\(MclMeta.version))")
 
-            guard let binaryAsset = release.assets.first(where: {
-                let n = $0.name.lowercased()
-                return n == "mcl" || n == "mcl-arm64" || n == "mcl-macos-arm64"
-            }), let downloadURL = URL(string: binaryAsset.browser_download_url) else {
-                fputs("Error: No arm64 binary asset found in release \(release.tag_name).\n", stderr)
-                fputs("Visit: \(release.html_url)\n", stderr)
+            guard let downloadURL = ReleaseVerification.releaseDownloadURL(
+                repo: MclMeta.githubRepo,
+                tag: releaseTag,
+                assetName: Self.releaseAssetName
+            ), let shaURL = ReleaseVerification.releaseDownloadURL(
+                repo: MclMeta.githubRepo,
+                tag: releaseTag,
+                assetName: Self.checksumAssetName
+            ) else {
+                fputs("Error: Could not construct trusted download URLs for release \(releaseTag).\n", stderr)
                 return 1
             }
 
-            // Fail-closed: require a SHA-256 checksum asset in the release before downloading or installing.
-            let expectedShaAssetName = "\(binaryAsset.name.lowercased()).sha256"
-            let shaAsset = release.assets.first(where: {
-                $0.name.lowercased() == expectedShaAssetName
-            }) ?? release.assets.first(where: {
-                let n = $0.name.lowercased()
-                return n.hasSuffix(".sha256") || n == "checksums.txt" || n == "sha256sums.txt"
-            })
-            guard let shaAsset, let shaURL = URL(string: shaAsset.browser_download_url) else {
-                fputs("Error: Release \(release.tag_name) is missing a required SHA-256 checksum asset. Aborting update.\n", stderr)
-                return 1
-            }
-
-            guard isAllowedGitHubDownloadURL(downloadURL), isAllowedGitHubDownloadURL(shaURL) else {
-                fputs("Error: Refusing untrusted release asset URL. Aborting update.\n", stderr)
-                return 1
-            }
-
-            print("Downloading \(binaryAsset.name)...")
+            print("Downloading \(Self.releaseAssetName)...")
             var binRequest = URLRequest(url: downloadURL)
             binRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
             binRequest.timeoutInterval = 60
-            let (binData, binResp) = try await session.data(for: binRequest)
+            let (binData, binResp) = try await downloadSession.data(for: binRequest)
             guard let binHTTP = binResp as? HTTPURLResponse, binHTTP.statusCode == 200 else {
                 let code = (binResp as? HTTPURLResponse)?.statusCode ?? -1
-                fputs("Error: Download failed with HTTP \(code).\n", stderr)
+                fputs("Error: Download failed for '\(Self.releaseAssetName)' in \(releaseTag) (HTTP \(code)).\n", stderr)
+                fputs("Visit: https://github.com/\(MclMeta.githubRepo)/releases/tag/\(releaseTag)\n", stderr)
                 return 1
             }
 
-            print("Verifying SHA-256 checksum (\(shaAsset.name))...")
+            print("Verifying SHA-256 checksum (\(Self.checksumAssetName))...")
             var shaRequest = URLRequest(url: shaURL)
             shaRequest.setValue("macCLIner/\(MclMeta.version)", forHTTPHeaderField: "User-Agent")
             shaRequest.timeoutInterval = 15
-            let (shaData, shaResp) = try await session.data(for: shaRequest)
+            let (shaData, shaResp) = try await downloadSession.data(for: shaRequest)
             guard let shaHTTP = shaResp as? HTTPURLResponse, shaHTTP.statusCode == 200 else {
                 let code = (shaResp as? HTTPURLResponse)?.statusCode ?? -1
-                fputs("Error: Failed to download SHA-256 checksum asset (HTTP \(code)). Aborting update.\n", stderr)
+                fputs("Error: Release \(releaseTag) is missing required checksum '\(Self.checksumAssetName)' (HTTP \(code)). Aborting update.\n", stderr)
                 return 1
             }
             guard let shaText = String(data: shaData, encoding: .utf8) else {
                 fputs("Error: SHA-256 checksum asset is not valid UTF-8. Aborting update.\n", stderr)
                 return 1
             }
-            guard let expected = extractExpectedSHA256(from: shaText, assetName: binaryAsset.name) else {
-                fputs("Error: Could not parse a valid 64-hex SHA-256 checksum for \(binaryAsset.name). Aborting update.\n", stderr)
+            guard let expected = extractExpectedSHA256(from: shaText, assetName: Self.releaseAssetName) else {
+                fputs("Error: Could not parse a valid 64-hex SHA-256 checksum for \(Self.releaseAssetName). Aborting update.\n", stderr)
                 return 1
             }
 

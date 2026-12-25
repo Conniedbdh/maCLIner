@@ -14,10 +14,51 @@ public enum ReleaseVerification {
             return false
         }
         return host == "github.com"
-            || host == "api.github.com"
             || host == "objects.githubusercontent.com"
             || host == "release-assets.githubusercontent.com"
             || host.hasSuffix(".githubusercontent.com")
+    }
+
+    /// Extracts the release tag from a resolved `https://github.com/<owner>/<repo>/releases/tag/<tag>` URL.
+    /// Returns `nil` when the URL is untrusted, points to `/releases` (no published releases), or has an invalid tag.
+    public static func extractReleaseTag(fromLatestRedirectURL url: URL, repo: String) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com" else {
+            return nil
+        }
+        let expectedPrefix = "/\(repo)/releases/tag/"
+        let path = url.path
+        guard path.lowercased().hasPrefix(expectedPrefix.lowercased()) else {
+            return nil
+        }
+        let rawTag = String(path.dropFirst(expectedPrefix.count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTag.isEmpty,
+              !rawTag.contains("/"),
+              rawTag != ".",
+              rawTag != "..",
+              !rawTag.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        return rawTag
+    }
+
+    /// Builds a direct GitHub Release asset download URL (`https://github.com/<repo>/releases/download/<tag>/<asset>`).
+    public static func releaseDownloadURL(repo: String, tag: String, assetName: String) -> URL? {
+        guard !repo.isEmpty,
+              !tag.isEmpty, !tag.contains("/"), tag != ".", tag != "..",
+              !assetName.isEmpty, !assetName.contains("/"), assetName != ".", assetName != ".." else {
+            return nil
+        }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        guard let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: allowed),
+              let encodedAsset = assetName.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: "https://github.com/\(repo)/releases/download/\(encodedTag)/\(encodedAsset)"),
+              isAllowedGitHubDownloadURL(url) else {
+            return nil
+        }
+        return url
     }
 
     public static func stripLeadingV(_ raw: String) -> String {
